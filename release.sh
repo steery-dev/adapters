@@ -61,4 +61,5 @@ done
 commit=$(git rev-parse HEAD)
 git fetch --quiet origin
 [[ -n $(git branch -r --contains "$commit") ]] || { echo "release.sh: push $commit first" >&2; exit 1; }
-gh release create "$tag" --title "$tag" --target "$commit" dist/release/*
+# Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
+GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null
