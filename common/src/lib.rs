@@ -12,8 +12,9 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
+use steery_sdk::start::{Command, Stdio};
 use steery_sdk::wire::process;
 use steery_sdk::{Error, Notifier, Program, refusal};
 
@@ -80,7 +81,7 @@ pub fn start(
     };
     let stdout = append(&start.stdout).map_err(|e| failed("stdout", &start.stdout, e))?;
     let stderr = append(&start.stderr).map_err(|e| failed("stderr", &start.stderr, e))?;
-    let mut command = tokio::process::Command::new(program);
+    let mut command = Command::new(program);
     command
         .args(args)
         .env_clear()
@@ -88,21 +89,13 @@ pub fn start(
         .current_dir(&start.cwd)
         .stdin(stdin)
         .stdout(stdout)
-        .stderr(stderr);
+        .stderr(stderr)
+        .session();
     if let Some(what) = &start.started {
         command.env("STEERY_STARTED", format!("{}:{what}", std::process::id()));
     }
-    // SAFETY: setsid is async-signal-safe, and the closure touches nothing else.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let mut child = command
-        .spawn()
+        .spawn_async()
         .map_err(|e| Error::refused(refusal::START_FAILED, format!("{program}: {e}")))?;
     let pid = child
         .id()

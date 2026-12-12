@@ -8,13 +8,14 @@ use std::io;
 use std::mem::size_of;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::ptr;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use libc::c_int;
 use steery_adapter_common::user_name;
+use steery_sdk::start::Command;
 use steery_sdk::wire::{self, process};
 use steery_sdk::{Error, refusal};
 use tokio::time::Instant;
@@ -701,12 +702,10 @@ async fn run(program: &str, args: &[&str], deadline: Instant) -> Result<(), Stri
 
 /// Runs `program` with `args` to its end before `deadline`, whatever its exit status.
 async fn output(program: &str, args: &[&str], deadline: Instant) -> Result<Output, String> {
-    let command = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout_at(deadline, command).await {
+    let mut command = Command::new(program);
+    command.args(args).kill_on_drop(true);
+    let running = command.output_async();
+    match tokio::time::timeout_at(deadline, running).await {
         Err(_) => Err(format!(
             "`{program} {}` did not finish in time",
             args.join(" ")

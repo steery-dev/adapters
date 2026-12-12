@@ -125,6 +125,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72eb374a00caee87801f0a1743c2bd95da0118975f115310ed9a40e5c269f589"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "steery-adapter-common"
 version = "0.1.0"
 dependencies = [
@@ -136,8 +146,8 @@ dependencies = [
 
 [[package]]
 name = "steery-sdk"
-version = "3.5.0"
-source = "git+https://github.com/steery-dev/sdk?tag=v3.5.0#f5e29adc18bceee856f9cbaa43f3a88da5a2a9f5"
+version = "23.2.0"
+source = "git+https://github.com/steery-dev/sdk?tag=v23.2.0#7b3e81b7c948347c687ede76e81fe2513c2d6643"
 dependencies = [
  "libc",
  "serde",
@@ -188,6 +198,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
+ "socket2",
  "tokio-macros",
  "windows-sys",
 ]

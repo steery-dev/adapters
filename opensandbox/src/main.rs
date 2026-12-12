@@ -20,10 +20,13 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use steery_sdk::wire::hosts::{self, Ensure, Named, Put, Source, State};
 use steery_sdk::wire::{self, Empty};
-use steery_sdk::{Error, PROTOCOL, Program, method, params as given, refusal, result};
+use steery_sdk::{Error, Program, method, params as given, refusal, result};
 
 use crate::channel::Channels;
 use crate::provider::{Fail, Found, Provider};
+
+/// The adapters speak protocol 3 whatever SDK they build with.
+const PROTOCOL: u32 = 3;
 
 /// The metadata every host this adapter makes carries, and every list is filtered by.
 const MINE: (&str, &str) = ("steery", "host");

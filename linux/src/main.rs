@@ -7,15 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
 use steery_adapter_common::user_name;
+use steery_sdk::start::Command;
 use steery_sdk::wire::{self, process};
-use steery_sdk::{Error, PROTOCOL, Program, method, refusal};
+use steery_sdk::{Error, Program, method, refusal};
 use tokio::time::Instant;
+
+/// The adapters speak protocol 3 whatever SDK they build with.
+const PROTOCOL: u32 = 3;
 
 /// The seconds the runtime takes to stop once asked: its own shutdown grace, which its
 /// unit gives systemd before it kills it.
@@ -803,11 +807,9 @@ async fn systemctl(args: &[&str], deadline: Instant) -> Result<String, String> {
 /// line saying how it failed, the manager's own words where it said any.
 async fn run(program: &str, args: &[&str], deadline: Instant) -> Result<String, String> {
     let said = format!("`{program} {}`", args.join(" "));
-    let output = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let mut command = Command::new(program);
+    command.args(args).kill_on_drop(true);
+    let output = command.output_async();
     match tokio::time::timeout_at(deadline, output).await {
         Err(_) => Err(format!("{said} did not finish in time")),
         Ok(Err(e)) => Err(format!("{said}: {e}")),
