@@ -4,9 +4,9 @@
 //! runtime's command; a file is written by one, carrying its bytes on standard input.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
+use steery_sdk::start::{Command, Stdio};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::api::Ssh;
@@ -30,7 +30,7 @@ impl Keys {
         if !private.exists() || !public.exists() {
             let _ = std::fs::remove_file(&private);
             let _ = std::fs::remove_file(&public);
-            let made = std::process::Command::new("ssh-keygen")
+            let made = Command::new("ssh-keygen")
                 .args([
                     "-q",
                     "-t",
@@ -42,7 +42,6 @@ impl Keys {
                     "-f",
                 ])
                 .arg(&private)
-                .stdin(Stdio::null())
                 .output()
                 .map_err(|e| format!("ssh-keygen did not run: {e}"))?;
             if !made.status.success() {
@@ -180,13 +179,13 @@ trap - EXIT
 /// its standard error's last line where it fails.
 pub async fn run(argv: &[String], input: Vec<u8>, within: Duration) -> Result<(), String> {
     let (program, args) = argv.split_first().ok_or("no command")?;
-    let mut child = tokio::process::Command::new(program)
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn()
+        .spawn_async()
         .map_err(|e| format!("{program} did not start: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no standard input")?;
     let ran = async {

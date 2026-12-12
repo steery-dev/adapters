@@ -25,9 +25,12 @@ use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use steery_sdk::wire::{self, hosts};
-use steery_sdk::{Error, PROTOCOL, Program, method, refusal};
+use steery_sdk::{Error, Program, method, refusal};
 
 use api::{Boat, Create, Deadline, Env, FAILED, Fault, Fork, MAKING, RUNNING};
+
+/// The adapters speak protocol 3 whatever SDK they build with.
+const PROTOCOL: u32 = 3;
 
 /// The label every host this adapter makes carries, and every list is filtered by.
 const MINE: (&str, &str) = ("steery", "host");

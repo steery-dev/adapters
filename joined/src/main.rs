@@ -19,10 +19,13 @@ use std::sync::{Arc, RwLock};
 use serde_json::Value;
 use steery_sdk::wire::hosts::{self, Named};
 use steery_sdk::wire::{self, Empty};
-use steery_sdk::{Error, PROTOCOL, Program, method, params as given, refusal, result};
+use steery_sdk::{Error, Program, method, params as given, refusal, result};
 
 use crate::channel::Channels;
 use crate::server::Server;
+
+/// The adapters speak protocol 3 whatever SDK they build with.
+const PROTOCOL: u32 = 3;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
