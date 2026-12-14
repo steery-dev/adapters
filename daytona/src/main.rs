@@ -26,9 +26,6 @@ use tokio::time::Instant;
 
 use api::{BuildInfo, Create, Daytona, Deadline, Env, Fault};
 
-/// The adapters speak protocol 3 whatever SDK they build with.
-const PROTOCOL: u32 = 3;
-
 /// The label every host this adapter makes carries, and every list is filtered by.
 const MINE: (&str, &str) = ("steery", "host");
 /// The label that finds a host again by the runtime's key.
@@ -106,11 +103,12 @@ fn ssh_within(path: &std::ffi::OsStr) -> bool {
 
 impl Program for Adapter {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        if !params.protocol.contains(&PROTOCOL) {
-            return Err(Error::invalid(format!(
-                "this adapter speaks protocol {PROTOCOL} only"
-            )));
-        }
+        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
+            Error::invalid(format!(
+                "this adapter speaks protocols {:?} only",
+                steery_sdk::PROTOCOLS
+            ))
+        })?;
         let given = |name: &str| params.settings.get(name).filter(|value| !value.is_empty());
         let disk = disk_of(given("DAYTONA_DISK_GB").map(String::as_str))
             .map_err(|why| Error::refused(refusal::REFUSED, why))?;
@@ -136,7 +134,7 @@ impl Program for Adapter {
         // run; the channel and the list still refuse, as the guard where it is used.
         let unavailable = self.reach().err().map(|_| NO_SSH.to_owned());
         Ok(wire::Initialized {
-            protocol: PROTOCOL,
+            protocol,
             program: wire::ProgramInfo {
                 id: "daytona".parse().map_err(Error::invalid)?,
                 kind: wire::Kind::Machine,
@@ -979,7 +977,7 @@ mod tests {
     #[test]
     fn without_an_ssh_client_initialize_says_daytona_is_unavailable_here() {
         let params: wire::InitializeParams = serde_json::from_value(serde_json::json!({
-            "protocol": [PROTOCOL],
+            "protocol": steery_sdk::PROTOCOLS,
             "runtime": {"release": "6.10.3", "os": "linux", "arch": "x86_64"},
             "home": "/home/p", "config": "/home/p/.config/steery",
         }))

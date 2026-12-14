@@ -29,9 +29,6 @@ use steery_sdk::{Error, Program, method, refusal};
 
 use api::{Boat, Create, Deadline, Env, FAILED, Fault, Fork, MAKING, RUNNING};
 
-/// The adapters speak protocol 3 whatever SDK they build with.
-const PROTOCOL: u32 = 3;
-
 /// The label every host this adapter makes carries, and every list is filtered by.
 const MINE: (&str, &str) = ("steery", "host");
 /// The label that finds a host again by the runtime's key.
@@ -138,11 +135,12 @@ fn within(path: &std::ffi::OsStr, program: &str) -> bool {
 
 impl Program for Adapter {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        if !params.protocol.contains(&PROTOCOL) {
-            return Err(Error::invalid(format!(
-                "this adapter speaks protocol {PROTOCOL} only"
-            )));
-        }
+        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
+            Error::invalid(format!(
+                "this adapter speaks protocols {:?} only",
+                steery_sdk::PROTOCOLS
+            ))
+        })?;
         let given = |name: &str| {
             params
                 .settings
@@ -188,7 +186,7 @@ impl Program for Adapter {
         // run; the channel, the put and the list still refuse, as the guard where used.
         let unavailable = self.reach().err().map(|_| NO_SSH.to_owned());
         Ok(wire::Initialized {
-            protocol: PROTOCOL,
+            protocol,
             program: wire::ProgramInfo {
                 id: "boat".parse().map_err(Error::invalid)?,
                 kind: wire::Kind::Machine,
@@ -1147,7 +1145,7 @@ mod tests {
     fn initialize_says_what_is_missing_and_refuses_a_size_boat_has_not() {
         let params = |settings: Value| -> wire::InitializeParams {
             serde_json::from_value(json!({
-                "protocol": [PROTOCOL],
+                "protocol": steery_sdk::PROTOCOLS,
                 "runtime": {"release": "7.0.171", "os": "linux", "arch": "x86_64"},
                 "home": "/home/p", "config": "/home/p/.config/steery",
                 "settings": settings,

@@ -24,9 +24,6 @@ use steery_sdk::{Error, Program, method, params as given, refusal, result};
 use crate::channel::Channels;
 use crate::server::Server;
 
-/// The adapters speak protocol 3 whatever SDK they build with.
-const PROTOCOL: u32 = 3;
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
     let mut shared = None;
@@ -63,15 +60,16 @@ impl Joined {
 
 impl Program for Joined {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        if !params.protocol.contains(&PROTOCOL) {
-            return Err(Error::invalid(format!(
-                "this adapter speaks protocol {PROTOCOL} only"
-            )));
-        }
+        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
+            Error::invalid(format!(
+                "this adapter speaks protocols {:?} only",
+                steery_sdk::PROTOCOLS
+            ))
+        })?;
         *self.server.write().unwrap_or_else(|e| e.into_inner()) =
             Server::new(&params.settings).map(Arc::new);
         Ok(wire::Initialized {
-            protocol: PROTOCOL,
+            protocol,
             program: wire::ProgramInfo {
                 id: "joined".parse().map_err(Error::invalid)?,
                 kind: wire::Kind::Machine,

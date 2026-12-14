@@ -25,9 +25,6 @@ use steery_sdk::{Error, Program, method, params as given, refusal, result};
 use crate::channel::Channels;
 use crate::provider::{Fail, Found, Provider};
 
-/// The adapters speak protocol 3 whatever SDK they build with.
-const PROTOCOL: u32 = 3;
-
 /// The metadata every host this adapter makes carries, and every list is filtered by.
 const MINE: (&str, &str) = ("steery", "host");
 /// The metadata that finds a host again by the runtime's key.
@@ -111,15 +108,16 @@ impl OpenSandbox {
 
 impl Program for OpenSandbox {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        if !params.protocol.contains(&PROTOCOL) {
-            return Err(Error::invalid(format!(
-                "this adapter speaks protocol {PROTOCOL} only"
-            )));
-        }
+        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
+            Error::invalid(format!(
+                "this adapter speaks protocols {:?} only",
+                steery_sdk::PROTOCOLS
+            ))
+        })?;
         *self.provider.write().unwrap_or_else(|e| e.into_inner()) =
             Provider::new(&params.settings).map(Arc::new);
         Ok(wire::Initialized {
-            protocol: PROTOCOL,
+            protocol,
             program: wire::ProgramInfo {
                 id: "opensandbox".parse().map_err(Error::invalid)?,
                 kind: wire::Kind::Machine,
