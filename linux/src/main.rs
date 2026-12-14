@@ -18,9 +18,6 @@ use steery_sdk::wire::{self, process};
 use steery_sdk::{Error, Program, method, refusal};
 use tokio::time::Instant;
 
-/// The adapters speak protocol 3 whatever SDK they build with.
-const PROTOCOL: u32 = 3;
-
 /// The seconds the runtime takes to stop once asked: its own shutdown grace, which its
 /// unit gives systemd before it kills it.
 const STOP_GRACE_SECS: u64 = 40;
@@ -44,14 +41,15 @@ struct Linux {
 
 impl Program for Linux {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        if !params.protocol.contains(&PROTOCOL) {
-            return Err(Error::invalid(format!(
-                "this adapter speaks protocol {PROTOCOL} only"
-            )));
-        }
+        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
+            Error::invalid(format!(
+                "this adapter speaks protocols {:?} only",
+                steery_sdk::PROTOCOLS
+            ))
+        })?;
         let _ = self.home.set(params.home.clone());
         Ok(wire::Initialized {
-            protocol: PROTOCOL,
+            protocol,
             program: wire::ProgramInfo {
                 id: "linux".parse().map_err(Error::invalid)?,
                 kind: wire::Kind::Machine,
