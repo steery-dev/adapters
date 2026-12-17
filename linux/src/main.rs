@@ -394,8 +394,8 @@ impl Linux {
     /// whole, so the slice never runs the computer out of memory. The service keeps every
     /// directory of the `PATH` the unit on disk gave it. The commands load the units,
     /// enable the socket and the service, bind the socket again only where its address
-    /// moved, and let the user linger, which may be refused: the runtime then runs while
-    /// the user is logged in.
+    /// moved, and enable lingering when it is off, which may be refused: the runtime then
+    /// runs while the user is logged in.
     fn service_plan(&self, plan: process::ServicePlan) -> Result<process::Plan, Error> {
         let label = unit_label(&plan.label)?;
         if !(1..=100).contains(&plan.cpu) {
@@ -491,6 +491,8 @@ impl Linux {
                 .collect(),
             may_fail: false,
         };
+        // SAFETY: geteuid always succeeds and reads the current process's effective UID.
+        let user = user_name(unsafe { libc::geteuid() });
         Ok(process::Plan {
             files: [
                 (service_path, service_unit),
@@ -508,10 +510,7 @@ impl Linux {
                 manage(&["daemon-reload"]),
                 manage(&["enable", &socket, &service]),
                 manage(&[if moved { "restart" } else { "start" }, &socket]),
-                process::PlanCommand {
-                    argv: vec!["loginctl".into(), "enable-linger".into()],
-                    may_fail: true,
-                },
+                enable_linger(&user),
             ],
         })
     }
@@ -1024,6 +1023,37 @@ static CLOCK: LazyLock<Option<(u64, u64)>> = LazyLock::new(|| {
     (tick > 0).then_some((boot * 1000, tick as u64))
 });
 
+/// Enables systemd lingering for `user` only where `Linger` is not already `yes`.
+/// Over SSH, polkit denies `loginctl enable-linger` even when lingering is already on;
+/// reading `Linger` first keeps setup quiet when it is, and appends the root command to
+/// stderr when lingering is off and permission is denied.
+fn enable_linger(user: &str) -> process::PlanCommand {
+    let script = "\
+        u=$1; \
+        case \"$(LC_ALL=C loginctl -p Linger show-user \"$u\" 2>/dev/null)\" in \
+          *Linger=yes*) exit 0;; \
+        esac; \
+        out=$(LC_ALL=C loginctl --no-ask-password enable-linger \"$u\" 2>&1); \
+        rc=$?; \
+        [ \"$rc\" -eq 0 ] && exit 0; \
+        [ -n \"$out\" ] && printf '%s\\n' \"$out\" >&2; \
+        case \"$out\" in \
+          *[Ii]nteractive\\ authentication*|*[Aa]ccess\\ denied*|*[Pp]ermission\\ denied*|*[Oo]peration\\ not\\ permitted*|*[Nn]ot\\ authorized*|*[Aa]uthorization*|*[Aa]uthentication*|*[Pp]olkit*) \
+            printf 'run as root to keep steery running after logout: sudo loginctl enable-linger %s\\n' \"$u\" >&2;; \
+        esac; \
+        exit \"$rc\"";
+    process::PlanCommand {
+        argv: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+            "loginctl enable-linger".to_owned(),
+            user.to_owned(),
+        ],
+        may_fail: true,
+    }
+}
+
 /// Refused `not-found` unless the pid runs with a start time within `SAME_START_MS` of
 /// the given one.
 fn same(pid: u32, process_start: u64) -> Result<(), Error> {
@@ -1037,5 +1067,168 @@ fn same(pid: u32, process_start: u64) -> Result<(), Error> {
             refusal::NOT_FOUND,
             format!("pid {pid} is gone"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    struct FakeLoginctl {
+        dir: PathBuf,
+        log: PathBuf,
+    }
+
+    impl FakeLoginctl {
+        fn new(name: &str, body: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("steery-linux-linger-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("calls.log");
+            let bin = dir.join("loginctl");
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n{body}\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir, log }
+        }
+
+        fn run(&self, command: &process::PlanCommand) -> std::process::Output {
+            let base = std::env::var("PATH").unwrap_or_default();
+            std::process::Command::new(&command.argv[0])
+                .args(&command.argv[1..])
+                .env("PATH", format!("{}:{base}", self.dir.display()))
+                .output()
+                .unwrap()
+        }
+
+        fn calls(&self) -> String {
+            fs::read_to_string(&self.log).unwrap_or_default()
+        }
+    }
+
+    impl Drop for FakeLoginctl {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn enable_linger_skips_enable_when_already_on() {
+        let fake = FakeLoginctl::new(
+            "already-on",
+            r#"
+case "$*" in
+  *"show-user"*) printf 'Linger=yes\n'; exit 0 ;;
+  *"enable-linger"*) printf 'Failed to enable linger: Interactive authentication required.\n' >&2; exit 1 ;;
+esac
+exit 2
+"#,
+        );
+        let cmd = enable_linger("quentin");
+        assert!(cmd.may_fail);
+        let out = fake.run(&cmd);
+        assert!(
+            out.status.success(),
+            "expected exit 0 when Linger=yes, got {:?}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "expected no stderr, got {:?}",
+            out.stderr
+        );
+        let calls = fake.calls();
+        assert!(calls.contains("show-user quentin"), "calls: {calls}");
+        assert!(
+            !calls.contains("enable-linger"),
+            "must not call enable-linger: {calls}"
+        );
+    }
+
+    #[test]
+    fn enable_linger_runs_and_succeeds_when_off_and_allowed() {
+        let fake = FakeLoginctl::new(
+            "off-allowed",
+            r#"
+case "$*" in
+  *"show-user"*) printf 'Linger=no\n'; exit 0 ;;
+  *"enable-linger"*) exit 0 ;;
+esac
+exit 2
+"#,
+        );
+        let out = fake.run(&enable_linger("quentin"));
+        assert!(
+            out.status.success(),
+            "expected exit 0, got {:?}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let calls = fake.calls();
+        assert!(
+            calls.contains("--no-ask-password enable-linger quentin"),
+            "calls: {calls}"
+        );
+    }
+
+    #[test]
+    fn enable_linger_prints_root_command_when_off_and_denied() {
+        let fake = FakeLoginctl::new(
+            "off-denied",
+            r#"
+case "$*" in
+  *"show-user"*) printf 'Linger=no\n'; exit 0 ;;
+  *"enable-linger"*) printf 'Failed to enable linger: Interactive authentication required.\n' >&2; exit 1 ;;
+esac
+exit 2
+"#,
+        );
+        let out = fake.run(&enable_linger("quentin"));
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Interactive authentication required."),
+            "stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("sudo loginctl enable-linger quentin"),
+            "stderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn enable_linger_omits_root_command_on_non_permission_failure() {
+        let fake = FakeLoginctl::new(
+            "no-bus",
+            r#"
+case "$*" in
+  *"show-user"*) exit 1 ;;
+  *"enable-linger"*) printf 'Failed to connect to bus: No such file or directory\n' >&2; exit 1 ;;
+esac
+exit 2
+"#,
+        );
+        let out = fake.run(&enable_linger("quentin"));
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Failed to connect to bus"),
+            "stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("sudo loginctl enable-linger"),
+            "stderr should not suggest sudo on bus failure: {stderr}"
+        );
     }
 }
