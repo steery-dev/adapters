@@ -153,7 +153,8 @@ another target is kept beside the record, so a host gets the Linux build it need
   (`CPUQuota` of `cpu` percent of what the computer grants; `MemoryMax` of `cpu` percent
   of physical memory, `MemoryHigh` nine tenths of it). Its commands reload systemd,
   enable the socket and the service, bind the socket again only where its unit changed,
-  and `loginctl enable-linger`, which may fail.
+  and enable lingering with `loginctl` when `Linger` is not already `yes`, which may fail
+  (printing `sudo loginctl enable-linger <user>` when permission is denied).
 - `service/status` answers whether the unit is on disk and systemd runs it, its pid, and
   `granted`: online cores, narrowed by the CPU affinity and every cgroup v1 or v2 quota
   above the runtime's own slice, in percent of one core.
