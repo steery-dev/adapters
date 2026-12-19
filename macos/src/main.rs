@@ -77,6 +77,10 @@ impl Program for Mac {
                 result(blocking(move || macos::files(files)).await?)
             }
             method::PROCESS_LISTENING => result(macos::listening(given(params)?).await?),
+            steery_sdk_27::method::PROCESS_CONNECTED => {
+                let connected = given(params)?;
+                result(blocking(move || macos::connected(connected)).await?)
+            }
             method::PROCESS_SIGNAL => {
                 let signal = given(params)?;
                 result(blocking(move || Ok(macos::signal(signal))).await?)
