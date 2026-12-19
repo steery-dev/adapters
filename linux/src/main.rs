@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{LazyLock, OnceLock};
@@ -16,6 +17,7 @@ use steery_adapter_common::user_name;
 use steery_sdk::start::Command;
 use steery_sdk::wire::{self, process};
 use steery_sdk::{Error, Program, method, refusal};
+use steery_sdk_27::wire::process::Connected;
 use tokio::time::Instant;
 
 /// The seconds the runtime takes to stop once asked: its own shutdown grace, which its
@@ -88,6 +90,10 @@ impl Program for Linux {
             method::PROCESS_LISTENING => {
                 let asked = given(params)?;
                 result(blocking(move || listening(asked)).await?)
+            }
+            steery_sdk_27::method::PROCESS_CONNECTED => {
+                let asked = given(params)?;
+                result(blocking(move || connected(asked)).await?)
             }
             method::PROCESS_SIGNAL => {
                 let asked = given(params)?;
@@ -317,6 +323,87 @@ fn listening_sockets(table: &str, port: u16) -> impl Iterator<Item = u64> + '_ {
         let at = u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok()?;
         (at == port && state == "0A" && inode != 0).then_some(inode)
     })
+}
+
+/// The processes that hold the end at loopback port `from` of a TCP connection whose other
+/// end is at loopback port `to`: the sockets of `/proc/net/tcp` and `tcp6` with those
+/// ends, in any state, and the processes holding a descriptor to one. Another user's
+/// descriptors are unreadable unless this runs as root, so their processes are left out.
+fn connected(connected: Connected) -> Result<process::Listed, Error> {
+    let mut tables = 0;
+    let mut sockets = BTreeSet::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = fs::read_to_string(table) else {
+            continue;
+        };
+        tables += 1;
+        sockets.extend(connected_sockets(&text, connected));
+    }
+    if tables == 0 {
+        return Err(Error::refused(
+            refusal::REFUSED,
+            "/proc/net/tcp and /proc/net/tcp6 are unreadable",
+        ));
+    }
+    let found = if sockets.is_empty() {
+        Vec::new()
+    } else {
+        all_pids()
+            .into_iter()
+            .filter(|&pid| holds_one(pid, &sockets))
+            .collect()
+    };
+    Ok(list(process::List { pids: Some(found) }))
+}
+
+/// The inodes of the sockets a `/proc/net/tcp` table lists with the local end at loopback
+/// port `from` and the remote end at loopback port `to`. Each row after the header reads
+/// `sl local remote st … inode`, each address as `<hex address>:<hex port>`.
+fn connected_sockets(table: &str, connected: Connected) -> impl Iterator<Item = u64> + '_ {
+    table.lines().skip(1).filter_map(move |row| {
+        let mut fields = row.split_whitespace();
+        let local = fields.nth(1)?;
+        let remote = fields.next()?;
+        let inode: u64 = fields.nth(6)?.parse().ok()?;
+        (inode != 0 && loopback_at(local, connected.from) && loopback_at(remote, connected.to))
+            .then_some(inode)
+    })
+}
+
+/// Whether a `/proc/net/tcp` address `<hex address>:<hex port>` is a loopback address at
+/// `port`. The address is hex of 32-bit words in host order, one for IPv4 and four for
+/// IPv6, so each word's bytes in host order are the address's bytes in network order.
+fn loopback_at(address: &str, port: u16) -> bool {
+    let Some((address, at)) = address.rsplit_once(':') else {
+        return false;
+    };
+    if u16::from_str_radix(at, 16).ok() != Some(port) {
+        return false;
+    }
+    let words = match address.len() {
+        8 => 1,
+        32 => 4,
+        _ => return false,
+    };
+    let mut bytes = [0u8; 16];
+    for (word, chunk) in bytes
+        .chunks_exact_mut(4)
+        .zip(address.as_bytes().chunks_exact(8))
+    {
+        let Some(value) = std::str::from_utf8(chunk)
+            .ok()
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        else {
+            return false;
+        };
+        word.copy_from_slice(&value.to_ne_bytes());
+    }
+    if words == 1 {
+        let [a, b, c, d, ..] = bytes;
+        return Ipv4Addr::new(a, b, c, d).is_loopback();
+    }
+    let address = Ipv6Addr::from(bytes);
+    address.is_loopback() || address.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
 }
 
 /// Whether `pid` holds a descriptor to one of `sockets`.

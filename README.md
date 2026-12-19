@@ -146,6 +146,8 @@ another target is kept beside the record, so a host gets the Linux build it need
   `process/signal` signals only a process whose start time still matches.
 - `process/listening` finds the `LISTEN` sockets on the port in `/proc/net/tcp` and `tcp6`
   and the processes holding them under `/proc/<pid>/fd`.
+- `process/connected` finds the sockets of `/proc/net/tcp` and `tcp6` from loopback port
+  `from` to loopback port `to`, in any state, and the processes holding them.
 - `service/plan` writes three systemd user units, as the runtime installs itself:
   `<label>.service` (the binary, `Restart=always`, `KillMode=process`, output appended to
   `log`, the `PATH` asked for merged with the one the unit on disk gave), `<label>.socket`
@@ -180,6 +182,8 @@ method.
   the adapter runs as root. `process/files` reads `proc_pidfdinfo`, and `process/signal`
   signals only a process whose start time still matches.
 - `process/listening` asks `lsof -iTCP:<port> -sTCP:LISTEN`.
+- `process/connected` reads each process's TCP sockets through `proc_pidfdinfo` and lists
+  those holding one from loopback port `from` to loopback port `to`, in any state.
 - `service/plan` writes the LaunchAgent `~/Library/LaunchAgents/<label>.plist`, as the
   runtime installs itself: `KeepAlive`, `ProcessType Interactive` (every core, no launchd
   throttling) at `Nice 10`, output appended to `log`, the

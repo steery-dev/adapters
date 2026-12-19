@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
 use std::mem::size_of;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -18,10 +19,23 @@ use steery_adapter_common::user_name;
 use steery_sdk::start::Command;
 use steery_sdk::wire::{self, process};
 use steery_sdk::{Error, refusal};
+use steery_sdk_27::wire::process::Connected;
 use tokio::time::Instant;
 
 /// `PROC_PIDFDVNODEPATHINFO` of `sys/proc_info.h`, which libc does not declare.
 const PROC_PIDFDVNODEPATHINFO: c_int = 2;
+
+/// `PROC_PIDFDSOCKETINFO` of `sys/proc_info.h`, which libc does not declare.
+const PROC_PIDFDSOCKETINFO: c_int = 3;
+
+/// `SOCKINFO_TCP` of `sys/proc_info.h`: a socket's `soi_proto` holds `pri_tcp`.
+const SOCKINFO_TCP: i32 = 2;
+
+/// `INI_IPV4` of `sys/proc_info.h`: an `in_sockinfo` of an IPv4 socket.
+const INI_IPV4: u8 = 0x1;
+
+/// `INI_IPV6` of `sys/proc_info.h`: an `in_sockinfo` of an IPv6 socket.
+const INI_IPV6: u8 = 0x2;
 
 /// `PROC_FLAG_EXEC` of `sys/proc_info.h`: the process has called exec.
 const PROC_FLAG_EXEC: u32 = 0x4000;
@@ -45,6 +59,94 @@ struct VnodeFdInfoWithPath {
     file: ProcFileInfo,
     path: libc::vnode_info_path,
 }
+
+/// `struct socket_fdinfo` of `sys/proc_info.h`, which libc does not declare.
+#[repr(C)]
+struct SocketFdInfo {
+    _pfi: ProcFileInfo,
+    psi: SocketInfo,
+}
+
+/// `struct socket_info` of `sys/proc_info.h`.
+#[repr(C)]
+struct SocketInfo {
+    _soi_stat: libc::vinfo_stat,
+    _soi_so: u64,
+    _soi_pcb: u64,
+    _soi_type: i32,
+    _soi_protocol: i32,
+    _soi_family: i32,
+    /// `soi_options` to `soi_error`.
+    _soi_shorts: [i16; 8],
+    _soi_oobmark: u32,
+    _soi_rcv: SockbufInfo,
+    _soi_snd: SockbufInfo,
+    soi_kind: i32,
+    _rfu_1: u32,
+    soi_proto: SocketProto,
+}
+
+/// `struct sockbuf_info` of `sys/proc_info.h`.
+#[repr(C)]
+struct SockbufInfo {
+    _sbi_counts: [u32; 5],
+    _sbi_flags: i16,
+    _sbi_timeo: i16,
+}
+
+/// The `soi_proto` union of `struct socket_info`: only its TCP member is read; its largest,
+/// `struct un_sockinfo`, sets its size.
+#[repr(C)]
+union SocketProto {
+    pri_tcp: TcpSockInfo,
+    _pri_un: [u64; 66],
+}
+
+/// `struct tcp_sockinfo` of `sys/proc_info.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TcpSockInfo {
+    tcpsi_ini: InSockInfo,
+    _tcpsi_state: i32,
+    _tcpsi_timer: [i32; 4],
+    _tcpsi_mss: i32,
+    _tcpsi_flags: u32,
+    _rfu_1: u32,
+    _tcpsi_tp: u64,
+}
+
+/// `struct in_sockinfo` of `sys/proc_info.h`. Each address is 16 bytes in network order:
+/// an IPv6 address, or an IPv4 one in its last 4.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InSockInfo {
+    insi_fport: i32,
+    insi_lport: i32,
+    _insi_gencnt: u64,
+    _insi_flags: u32,
+    _insi_flow: u32,
+    insi_vflag: u8,
+    _insi_ip_ttl: u8,
+    _rfu_1: u32,
+    insi_faddr: [u8; 16],
+    insi_laddr: [u8; 16],
+    _insi_v4: u8,
+    _insi_v6: [u32; 3],
+}
+
+const _: () = assert!(size_of::<ProcFileInfo>() == 24);
+const _: () = assert!(size_of::<libc::vinfo_stat>() == 136);
+const _: () = assert!(size_of::<SockbufInfo>() == 24);
+const _: () = assert!(size_of::<InSockInfo>() == 80);
+const _: () = assert!(size_of::<TcpSockInfo>() == 120);
+const _: () = assert!(size_of::<SocketProto>() == 528);
+const _: () = assert!(size_of::<SocketInfo>() == 768);
+const _: () = assert!(size_of::<SocketFdInfo>() == 792);
+const _: () = assert!(std::mem::offset_of!(SocketInfo, soi_kind) == 232);
+const _: () = assert!(std::mem::offset_of!(SocketInfo, soi_proto) == 240);
+const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_vflag) == 24);
+const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_faddr) == 32);
+const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_laddr) == 48);
 
 /// Starts `argv` detached (`steery_adapter_common::start`): launchd stops only the
 /// stopped job's own process group, so it outlives this adapter and the runtime. `scope` is
@@ -201,19 +303,7 @@ pub fn files(files: process::Files) -> Result<process::Paths, Error> {
         )
     };
     let pid = c_int::try_from(files.pid).map_err(|_| unreadable())?;
-    let size = size_of::<libc::proc_fdinfo>();
-    // SAFETY: a null buffer asks only for the size.
-    let bytes = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
-    let bytes = usize::try_from(bytes).map_err(|_| unreadable())?;
-    // Room for descriptors opened since the size.
-    // SAFETY: proc_fdinfo is plain data.
-    let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; bytes / size + 16];
-    let room = c_int::try_from(fds.len() * size).map_err(|_| unreadable())?;
-    // SAFETY: the buffer is valid for `room` bytes.
-    let bytes =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), room) };
-    let bytes = usize::try_from(bytes).map_err(|_| unreadable())?;
-    fds.truncate(bytes / size);
+    let fds = descriptors(pid).ok_or_else(unreadable)?;
     let mut paths = BTreeSet::new();
     for fd in fds {
         if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
@@ -247,6 +337,89 @@ pub fn files(files: process::Files) -> Result<process::Paths, Error> {
     Ok(process::Paths {
         paths: paths.into_iter().collect(),
     })
+}
+
+/// The processes that hold the end at loopback port `from` of a TCP connection whose
+/// other end is at loopback port `to`: each process whose socket descriptors
+/// (`proc_pidfdinfo`) hold one, in any state. Another user's descriptors are unreadable
+/// unless this runs as root, so their processes are left out.
+pub fn connected(connected: Connected) -> Result<process::Listed, Error> {
+    let found = all_pids()
+        .into_iter()
+        .filter(|&pid| {
+            let Ok(raw) = c_int::try_from(pid) else {
+                return false;
+            };
+            descriptors(raw).is_some_and(|fds| {
+                fds.iter().any(|fd| {
+                    fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32
+                        && holds(raw, fd.proc_fd, connected)
+                })
+            })
+        })
+        .collect();
+    Ok(list(process::List { pids: Some(found) }))
+}
+
+/// Whether descriptor `fd` of `pid` is a TCP socket whose end is at loopback port `from`
+/// and whose other end is at loopback port `to`. A descriptor closed since the list is not.
+fn holds(pid: c_int, fd: i32, connected: Connected) -> bool {
+    // SAFETY: the struct is plain data.
+    let mut socket: SocketFdInfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<SocketFdInfo>() as c_int;
+    // SAFETY: the buffer is valid for `size` bytes.
+    let read = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDSOCKETINFO,
+            (&raw mut socket).cast(),
+            size,
+        )
+    };
+    if read != size || socket.psi.soi_kind != SOCKINFO_TCP {
+        return false;
+    }
+    // SAFETY: `SOCKINFO_TCP` says the union holds `pri_tcp`.
+    let ini = unsafe { socket.psi.soi_proto.pri_tcp }.tcpsi_ini;
+    // The kernel keeps each port in network order in the low half of an int, as lsof
+    // reads it: `ntohs((u_short)insi_lport)`.
+    let port = |port: i32| u16::from_be(port as u16);
+    port(ini.insi_lport) == connected.from
+        && port(ini.insi_fport) == connected.to
+        && loopback(ini.insi_vflag, ini.insi_laddr)
+        && loopback(ini.insi_vflag, ini.insi_faddr)
+}
+
+/// Whether an `in_sockinfo` address is loopback: 127.0.0.0/8, `::1`, or an IPv4-mapped
+/// 127.x of an IPv6 socket.
+fn loopback(vflag: u8, address: [u8; 16]) -> bool {
+    if vflag & INI_IPV4 != 0 {
+        let [.., a, b, c, d] = address;
+        return Ipv4Addr::new(a, b, c, d).is_loopback();
+    }
+    let address = Ipv6Addr::from(address);
+    vflag & INI_IPV6 != 0
+        && (address.is_loopback() || address.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
+}
+
+/// A process's descriptors (`PROC_PIDLISTFDS`); none where it is gone or this user may not
+/// read them.
+fn descriptors(pid: c_int) -> Option<Vec<libc::proc_fdinfo>> {
+    let size = size_of::<libc::proc_fdinfo>();
+    // SAFETY: a null buffer asks only for the size.
+    let bytes = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+    let bytes = usize::try_from(bytes).ok()?;
+    // Room for descriptors opened since the size.
+    // SAFETY: proc_fdinfo is plain data.
+    let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; bytes / size + 16];
+    let room = c_int::try_from(fds.len() * size).ok()?;
+    // SAFETY: the buffer is valid for `room` bytes.
+    let bytes =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), room) };
+    let bytes = usize::try_from(bytes).ok()?;
+    fds.truncate(bytes / size);
+    Some(fds)
 }
 
 /// Sends the signal only where the pid still has the given start time, read right

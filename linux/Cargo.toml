@@ -7,6 +7,8 @@ description = "Steery's adapter for Linux: it starts, finds and signals processe
 
 [dependencies]
 steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v25.0.1" }
+# process/connected, which steery-sdk 27.1 adds; the adapter still speaks protocol 3 through steery-sdk 25.
+steery-sdk-27 = { package = "steery-sdk", git = "https://github.com/steery-dev/sdk", rev = "ab8b61e99d57eeb01b1c2fa58a34811ca6150c81" }
 steery-adapter-common = { path = "../common" }
 libc = "0.2"
 serde_json = "1"
