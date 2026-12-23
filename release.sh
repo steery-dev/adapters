@@ -25,6 +25,20 @@ done
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 
+# Keep incremental builds active even under CI=true (agent shells) and share a warm target
+# directory per crate across worktrees so cross-target builds reuse compiled dependencies.
+export CARGO_INCREMENTAL=1
+profile=${STEERY_RELEASE_PROFILE:-ship}
+if [[ -z "${STEERY_CARGO_CACHE_DIR:-}" ]]; then
+  if [[ $(uname -s) == Darwin ]]; then
+    cache_root="$HOME/Library/Caches/steery/cargo/adapters"
+  else
+    cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/steery/cargo/adapters"
+  fi
+else
+  cache_root=$STEERY_CARGO_CACHE_DIR
+fi
+
 # Linux builds link glibc 2.30 at most, so they run in every current Linux image.
 targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu.2.30 aarch64-unknown-linux-gnu.2.30)
 # Each crate and the systems it is built for: `apple`, `linux` or `all`.
@@ -42,8 +56,9 @@ for zig_target in "${targets[@]}"; do
   for entry in "${crates[@]}"; do
     crate=${entry%%:*} on=${entry#*:}
     [[ $on == all || $on == "$os" ]] || continue
-    (cd "$crate" && "${build[@]}" --release --locked --target "$zig_target")
-    cp "$crate/target/$target/release/steery-adapter-$crate" "dist/$target/"
+    crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
+    (cd "$crate" && CARGO_TARGET_DIR="$crate_target" "${build[@]}" --profile "$profile" --locked --target "$zig_target")
+    cp "$crate_target/$target/$profile/steery-adapter-$crate" "dist/$target/"
   done
 done
 

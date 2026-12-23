@@ -19,3 +19,9 @@ url = "2"
 
 # Its own workspace, so it builds alone.
 [workspace]
+
+[profile.ship]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
