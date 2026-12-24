@@ -23,6 +23,11 @@ for arg in "$@"; do
     *) usage ;;
   esac
 done
+# A published release carries a signature, so a publish run needs the signer before it builds.
+if [[ $publish -eq 1 ]]; then
+  [[ -f ${STEERY_RELEASE_SIGN:-} ]] || { echo "release.sh: --publish needs STEERY_RELEASE_SIGN, the path of Steery's release signer" >&2; exit 1; }
+  signer=$(cd "$(dirname "$STEERY_RELEASE_SIGN")" && pwd)/$(basename "$STEERY_RELEASE_SIGN")
+fi
 
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
@@ -79,8 +84,7 @@ commit=$(git rev-parse HEAD)
 git fetch --quiet origin
 [[ -n $(git branch -r --contains "$commit") ]] || { echo "release.sh: push $commit first" >&2; exit 1; }
 # The signature is a file beside the manifest, which the release uploads with it.
-[[ -n ${STEERY_RELEASE_SIGN:-} ]] || { echo "release.sh: set STEERY_RELEASE_SIGN to Steery's release signer" >&2; exit 1; }
-python3 "$STEERY_RELEASE_SIGN" sign-release --kind programs --channel https://github.com/steery-dev/adapters \
+python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/adapters \
   --manifest dist/release/steery-programs.json --commit "$commit" --seq "$(git rev-list --count "$commit")"
 # Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
 GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null
