@@ -2,3 +2,4 @@
 # as in steery-dev/server: install it once per machine (README.md, Building).
 [build]
 rustc-wrapper = "kache"
+incremental = true
