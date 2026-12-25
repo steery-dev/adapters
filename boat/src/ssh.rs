@@ -4,7 +4,7 @@
 //! `HostKeyAlias`. A channel is that `ssh` running the runtime's command; a file is written
 //! by one, carrying its bytes on standard input.
 
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,16 +75,26 @@ impl Keys {
 
     /// Atomically pins the host key Boat answered for host `id` on first connect (TOFU,
     /// refusing any silent host-key swap) under a SHA-256 `HostKeyAlias`, isolates OpenSSH
-    /// from `~/.ssh/config` (`-F /dev/null`), and answers the `ssh` command running `command`.
+    /// from `~/.ssh/config` (`-F /dev/null`), and answers the `ssh` command dialing
+    /// `verified_ip` directly (or `address(reach, scope)` when `None`) with no DNS TOCTOU.
     pub fn argv(
         &self,
         id: &str,
         reach: &Ssh,
         scope: NetScope,
+        verified_ip: Option<IpAddr>,
         command: &[String],
     ) -> Result<Vec<String>, String> {
         let ssh_user = ssh::validate_user(&reach.ssh_user, "Boat's SSH user")?;
         let (host, port) = address(reach, scope)?;
+        let connect_host = match verified_ip {
+            Some(ip) => {
+                let ip_str = ip.to_string();
+                ssh::validate_target_host(&ip_str, scope)?;
+                ip_str
+            }
+            None => host,
+        };
         let host_key = ssh::validate_host_key(&reach.host_key)?;
         let known = self.dir.join("known_hosts");
         ssh::private_dir(&known)?;
@@ -109,7 +119,7 @@ impl Keys {
         }
         argv.extend(["-p".to_owned(), port.to_string()]);
         argv.push("--".to_owned());
-        argv.push(format!("{ssh_user}@{host}"));
+        argv.push(format!("{ssh_user}@{connect_host}"));
         argv.push(
             command
                 .iter()
@@ -121,8 +131,9 @@ impl Keys {
     }
 }
 
-/// Validates Boat's SSH target address against `scope` and verifies its DNS-resolved IPs.
-pub async fn verify_reach(reach: &Ssh, scope: NetScope) -> Result<(), String> {
+/// Validates Boat's SSH target address against `scope` and verifies its DNS-resolved IPs,
+/// returning a verified `IpAddr` to dial directly with no DNS-rebinding TOCTOU.
+pub async fn verify_reach(reach: &Ssh, scope: NetScope) -> Result<IpAddr, String> {
     let (host, port) = address(reach, scope)?;
     ssh::verify_target_host(&host, port, scope).await
 }
@@ -291,6 +302,7 @@ mod tests {
                 "bx_ab/1",
                 &reach(Some("1.2.3.4:2200"), None),
                 NetScope::PublicOnly,
+                Some("1.2.3.4".parse().unwrap()),
                 &command,
             )
             .unwrap();
@@ -319,11 +331,16 @@ mod tests {
                 r"/home/user/.local/bin/steery host attach 'it'\''s'"
             ]
         );
-        // Same pinned key on a resumed IP succeeds without mutating the pin file.
+        // Same pinned key (even with trailing comment) on a resumed IP succeeds without mutating the pin file.
+        let resumed = Ssh {
+            host_key: format!("{TEST_KEY_1} root@sandbox"),
+            ..reach(None, Some("9.9.9.9"))
+        };
         keys.argv(
             "bx_ab/1",
-            &reach(None, Some("9.9.9.9")),
+            &resumed,
             NetScope::PublicOnly,
+            Some("9.9.9.9".parse().unwrap()),
             &command,
         )
         .unwrap();
@@ -334,7 +351,7 @@ mod tests {
             ..reach(None, Some("9.9.9.9"))
         };
         assert!(
-            keys.argv("bx_ab/1", &swapped, NetScope::PublicOnly, &command)
+            keys.argv("bx_ab/1", &swapped, NetScope::PublicOnly, None, &command)
                 .is_err()
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_pin);
@@ -358,7 +375,7 @@ mod tests {
                 ..reach(Some("1.2.3.4:22"), None)
             };
             assert!(
-                keys.argv("bx_1", &bad, NetScope::PublicOnly, &command)
+                keys.argv("bx_1", &bad, NetScope::PublicOnly, None, &command)
                     .is_err(),
                 "{bad_user:?}"
             );
@@ -375,7 +392,7 @@ mod tests {
         ] {
             let bad = reach(Some(bad_endpoint), None);
             assert!(
-                keys.argv("bx_1", &bad, NetScope::PublicOnly, &command)
+                keys.argv("bx_1", &bad, NetScope::PublicOnly, None, &command)
                     .is_err(),
                 "{bad_endpoint:?}"
             );
@@ -384,7 +401,6 @@ mod tests {
             "ssh-ed25519 QUJD".into(),
             format!("{TEST_KEY_1}\n@cert-authority * {TEST_KEY_2}"),
             format!("@cert-authority * {TEST_KEY_1}"),
-            format!("{TEST_KEY_1} extra"),
             "ssh-ed25519 not!base64".into(),
             "unknown-type AAAA".into(),
         ] {
@@ -393,7 +409,7 @@ mod tests {
                 ..reach(Some("1.2.3.4:22"), None)
             };
             assert!(
-                keys.argv("bx_1", &bad, NetScope::PublicOnly, &command)
+                keys.argv("bx_1", &bad, NetScope::PublicOnly, None, &command)
                     .is_err(),
                 "{bad_key:?}"
             );

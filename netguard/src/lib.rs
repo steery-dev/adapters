@@ -93,6 +93,17 @@ pub enum IpKind {
     AlwaysBlocked,
 }
 
+/// Environment variables checked for configured HTTP(S) proxy hostnames when
+/// `STEERY_ALLOW_HTTP_PROXY=1` is explicitly enabled.
+const PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
 /// Guard bound to one configured API base URL, shared across HTTP, WebSocket, and SSH checks.
 #[derive(Debug, Clone)]
 pub struct Guard {
@@ -100,12 +111,27 @@ pub struct Guard {
     base_url: Url,
     base_host: String,
     base_is_private: Arc<AtomicBool>,
+    proxy_hosts: Arc<Vec<String>>,
 }
 
 impl Guard {
     /// Validates a member-configured API base URL (`DAYTONA_API_URL`, `BOAT_API_URL`,
     /// `OPENSANDBOX_URL`, `STEERY_URL`) under `policy`.
     pub fn new(raw: &str, label: &str, policy: Policy) -> Result<Self, String> {
+        let proxy_hosts = if policy.allow_proxy {
+            configured_proxy_hosts()
+        } else {
+            Vec::new()
+        };
+        Self::with_proxy_hosts(raw, label, policy, proxy_hosts)
+    }
+
+    fn with_proxy_hosts(
+        raw: &str,
+        label: &str,
+        policy: Policy,
+        proxy_hosts: Vec<String>,
+    ) -> Result<Self, String> {
         let scope = if policy.allow_private {
             NetScope::AllowPrivate
         } else {
@@ -120,6 +146,7 @@ impl Guard {
             base_url,
             base_host,
             base_is_private: Arc::new(AtomicBool::new(is_private)),
+            proxy_hosts: Arc::new(proxy_hosts),
         })
     }
 
@@ -147,15 +174,20 @@ impl Guard {
     pub fn client_builder(&self) -> reqwest::ClientBuilder {
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SafeDnsResolver {
-                policy: self.policy,
-                base_host: self.base_host.clone(),
-                base_is_private: Arc::clone(&self.base_is_private),
-            }));
+            .dns_resolver(Arc::new(self.dns_resolver()));
         if self.policy.allow_proxy {
             builder
         } else {
             builder.no_proxy()
+        }
+    }
+
+    fn dns_resolver(&self) -> SafeDnsResolver {
+        SafeDnsResolver {
+            policy: self.policy,
+            base_host: self.base_host.clone(),
+            base_is_private: Arc::clone(&self.base_is_private),
+            proxy_hosts: Arc::clone(&self.proxy_hosts),
         }
     }
 
@@ -192,8 +224,8 @@ impl Guard {
             .port_or_known_default()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{label} has no port")))?;
         let addrs = resolve_checked(&host, port, scope).await?;
-        if is_base && addrs.iter().any(|addr| classify_ip(addr.ip()) == IpKind::PrivateOrLoopback) {
-            self.base_is_private.store(true, Ordering::Release);
+        if is_base {
+            update_base_private(&self.base_is_private, &addrs);
         }
         let mut last_err = None;
         for addr in addrs {
@@ -207,23 +239,64 @@ impl Guard {
     }
 }
 
+fn update_base_private(flag: &AtomicBool, addrs: &[SocketAddr]) {
+    let all_private = !addrs.is_empty()
+        && addrs
+            .iter()
+            .all(|addr| classify_ip(addr.ip()) == IpKind::PrivateOrLoopback);
+    flag.store(all_private, Ordering::Release);
+}
+
+fn configured_proxy_hosts() -> Vec<String> {
+    let mut hosts = Vec::new();
+    for var in PROXY_ENV_VARS {
+        let Ok(raw) = std::env::var(var) else {
+            continue;
+        };
+        if let Some(host) = extract_proxy_host(&raw)
+            && !hosts.contains(&host)
+        {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+fn extract_proxy_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = if raw.contains("://") {
+        Url::parse(raw).ok()?
+    } else {
+        Url::parse(&format!("http://{raw}")).ok()?
+    };
+    normalized_host(&parsed)
+}
+
 struct SafeDnsResolver {
     policy: Policy,
     base_host: String,
     base_is_private: Arc<AtomicBool>,
+    proxy_hosts: Arc<Vec<String>>,
 }
 
 impl Resolve for SafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
         let is_base = host == self.base_host;
+        let is_configured_proxy =
+            self.policy.allow_proxy && self.proxy_hosts.iter().any(|p| p == &host);
         let scope = if is_base {
             if self.policy.allow_private {
                 NetScope::AllowPrivate
             } else {
                 NetScope::PublicOnly
             }
-        } else if self.policy.allow_private && self.base_is_private.load(Ordering::Acquire) {
+        } else if is_configured_proxy
+            || (self.policy.allow_private && self.base_is_private.load(Ordering::Acquire))
+        {
             NetScope::AllowPrivate
         } else {
             NetScope::PublicOnly
@@ -231,12 +304,8 @@ impl Resolve for SafeDnsResolver {
         let base_is_private = Arc::clone(&self.base_is_private);
         Box::pin(async move {
             let resolved = resolve_checked(&host, 0, scope).await?;
-            if is_base
-                && resolved
-                    .iter()
-                    .any(|addr| classify_ip(addr.ip()) == IpKind::PrivateOrLoopback)
-            {
-                base_is_private.store(true, Ordering::Release);
+            if is_base {
+                update_base_private(&base_is_private, &resolved);
             }
             let addrs: Addrs = Box::new(resolved.into_iter());
             Ok(addrs)
@@ -620,5 +689,66 @@ mod tests {
                 .validate_derived_url("https://proxy.app.daytona.io/toolbox", "derived")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn base_is_private_requires_all_private_and_does_not_latch() {
+        let flag = AtomicBool::new(false);
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let rfc1918 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443);
+
+        // Dual public + loopback record must NOT mark the base private.
+        update_base_private(&flag, &[public, loopback]);
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Purely private resolution marks the base private.
+        update_base_private(&flag, &[loopback, rfc1918]);
+        assert!(flag.load(Ordering::Acquire));
+
+        // Subsequent public resolution clears the flag (no one-way latch).
+        update_base_private(&flag, &[public]);
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn allow_proxy_permits_configured_proxy_hostname_without_opening_other_private_hosts() {
+        assert_eq!(
+            extract_proxy_host("http://proxy.corp.local:3128").as_deref(),
+            Some("proxy.corp.local")
+        );
+        assert_eq!(
+            extract_proxy_host("localhost:8888").as_deref(),
+            Some("localhost")
+        );
+
+        let policy = Policy {
+            allow_private: false,
+            allow_proxy: true,
+        };
+        let with_proxy = Guard::with_proxy_hosts(
+            "https://app.daytona.io/api",
+            "DAYTONA_API_URL",
+            policy,
+            vec!["localhost".to_owned()],
+        )
+        .unwrap();
+        let resolver = with_proxy.dns_resolver();
+        let localhost_name: Name = "localhost".parse().unwrap();
+        let addrs: Vec<SocketAddr> = resolver.resolve(localhost_name).await.unwrap().collect();
+        assert!(!addrs.is_empty());
+        // Resolving a configured proxy must not unlock derived private URLs.
+        assert_eq!(with_proxy.derived_scope(), NetScope::PublicOnly);
+
+        // Without localhost in proxy_hosts, resolving localhost stays blocked.
+        let without_proxy = Guard::with_proxy_hosts(
+            "https://app.daytona.io/api",
+            "DAYTONA_API_URL",
+            policy,
+            vec!["other-proxy.local".to_owned()],
+        )
+        .unwrap();
+        let localhost_name: Name = "localhost".parse().unwrap();
+        assert!(without_proxy.dns_resolver().resolve(localhost_name).await.is_err());
     }
 }

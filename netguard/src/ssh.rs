@@ -95,17 +95,22 @@ pub fn validate_target_host(host: &str, scope: NetScope) -> Result<&str, String>
 }
 
 /// Validates an SSH host syntactically, applies `scope`, and verifies every DNS-resolved
-/// IP against `scope` before invoking `ssh`.
-pub async fn verify_target_host(host: &str, port: u16, scope: NetScope) -> Result<(), String> {
+/// IP against `scope`, returning a verified IP address so `ssh` dials it directly with no
+/// DNS-rebinding TOCTOU window.
+pub async fn verify_target_host(host: &str, port: u16, scope: NetScope) -> Result<IpAddr, String> {
     validate_target_host(host, scope)?;
-    resolve_checked(host, port, scope)
+    let addrs = resolve_checked(host, port, scope)
         .await
-        .map(|_| ())
-        .map_err(|e| format!("SSH host {host:?}: {e}"))
+        .map_err(|e| format!("SSH host {host:?}: {e}"))?;
+    addrs
+        .first()
+        .map(std::net::SocketAddr::ip)
+        .ok_or_else(|| format!("SSH host {host:?}: DNS lookup returned no addresses"))
 }
 
-/// Validates a single-line `<key-type> <base64>` SSH host key and parses the RFC 4253
-/// wire-format key blob to verify algorithm match and structural integrity.
+/// Validates a single-line `<key-type> <base64>[ <comment>]` SSH host key, parses the
+/// RFC 4253 wire-format key blob to verify algorithm match and structural integrity, and
+/// returns canonical `<key-type> <base64>` with any trailing comment stripped.
 pub fn validate_host_key(raw: &str) -> Result<String, String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("SSH host key contains control characters or newlines".into());
@@ -115,7 +120,7 @@ pub fn validate_host_key(raw: &str) -> Result<String, String> {
         return Err("SSH host key is empty or starts with a disallowed marker".into());
     }
     let parts: Vec<&str> = trimmed.split(' ').filter(|part| !part.is_empty()).collect();
-    if parts.len() != 2 {
+    if parts.len() < 2 {
         return Err("SSH host key must be `<key-type> <base64>`".into());
     }
     let (key_type, key_b64) = (parts[0], parts[1]);
@@ -352,12 +357,16 @@ mod tests {
     fn validates_rfc4253_host_key_structure() {
         assert_eq!(validate_host_key(KEY1).unwrap(), KEY1);
         assert_eq!(validate_host_key(KEY2).unwrap(), KEY2);
+        // Optional single-line trailing comment (e.g. from ssh_host_ed25519_key.pub) is stripped.
+        assert_eq!(
+            validate_host_key(&format!("{KEY1} root@sandbox-1")).unwrap(),
+            KEY1
+        );
         for bad in [
             "ssh-ed25519 QUJD",
             "ssh-ed25519 AAAA",
             &format!("{KEY1}\n@cert-authority * {KEY2}"),
             &format!("@cert-authority * {KEY1}"),
-            &format!("{KEY1} trailing"),
             "unknown-type AAAAC3NzaC1lZDI1NTE5AAAAIMsNpqIr3RU3sC+JBURm+b5x1L2k+zp0KbLhnmdAcikf",
         ] {
             assert!(validate_host_key(bad).is_err(), "must reject {bad:?}");

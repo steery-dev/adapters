@@ -28,11 +28,14 @@ cd "$root"
 # Keep incremental builds active for local dev; publish builds run clean without kache or
 # incremental caches from a clean tree whose commit is on origin/main.
 cargo_extra=()
+publish_target_root=""
 if [[ $publish -eq 1 ]]; then
   [[ -z $(git status --porcelain) ]] || { echo "release.sh: working tree is dirty; commit or clean before --publish" >&2; exit 1; }
   commit=$(git rev-parse HEAD)
   git fetch --quiet origin
   git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main" >&2; exit 1; }
+  publish_target_root=$(mktemp -d)
+  trap 'rm -rf "$publish_target_root"' EXIT
   export CARGO_INCREMENTAL=0
   export RUSTC_WRAPPER=""
   cargo_extra=(--config 'build.rustc-wrapper=""')
@@ -67,7 +70,11 @@ for zig_target in "${targets[@]}"; do
   for entry in "${crates[@]}"; do
     crate=${entry%%:*} on=${entry#*:}
     [[ $on == all || $on == "$os" ]] || continue
-    crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
+    if [[ $publish -eq 1 ]]; then
+      crate_target="$publish_target_root/$crate"
+    else
+      crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
+    fi
     (cd "$crate" && CARGO_TARGET_DIR="$crate_target" "${build[@]}" ${cargo_extra[@]+"${cargo_extra[@]}"} --profile "$profile" --locked --target "$zig_target")
     cp "$crate_target/$target/$profile/steery-adapter-$crate" "dist/$target/"
   done

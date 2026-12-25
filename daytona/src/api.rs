@@ -7,6 +7,7 @@
 //! answers it.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, Response, StatusCode, multipart};
@@ -357,9 +358,9 @@ impl Daytona {
         self.guard.derived_scope()
     }
 
-    /// Validates an SSH gateway host returned by Daytona against the derived-URL scope and
-    /// the same strict domain policy used for `toolbox_proxy_url`.
-    pub fn validate_ssh_gateway(&self, host: &str) -> Result<(), String> {
+    /// Validates an SSH gateway host and port returned by Daytona against the derived-URL
+    /// scope and the same strict domain policy used for `toolbox_proxy_url`.
+    pub fn validate_ssh_gateway(&self, host: &str, port: u16) -> Result<(), String> {
         ssh::validate_target_host(host, self.derived_scope())?;
         let lower = if let Some(ip) = parse_host_ip(host) {
             ip.to_string()
@@ -367,21 +368,27 @@ impl Daytona {
             host.trim_end_matches('.').to_ascii_lowercase()
         };
         let api_host = self.guard.base_host();
-        let allowed = lower == api_host
-            || (parse_host_ip(api_host).is_none() && lower == format!("ssh.{api_host}"))
-            || (self.is_daytona_cloud() && is_daytona_cloud_service_host(&lower, "ssh"))
-            || self.allowed_proxies.iter().any(|entry| entry.host == lower);
+        let allowed = if self.allowed_proxies.iter().any(|entry| entry.host == lower) {
+            self.allowed_proxies
+                .iter()
+                .any(|entry| entry.host == lower && entry.port.is_none_or(|p| p == port))
+        } else {
+            lower == api_host
+                || (parse_host_ip(api_host).is_none() && lower == format!("ssh.{api_host}"))
+                || (self.is_daytona_cloud() && is_daytona_cloud_service_host(&lower, "ssh"))
+        };
         if !allowed {
             return Err(format!(
-                "Daytona SSH gateway {host:?} is outside DAYTONA_API_URL's domain (add it to DAYTONA_ALLOWED_PROXY_DOMAINS if this is an expected regional gateway)"
+                "Daytona SSH gateway {host:?} (port {port}) is outside DAYTONA_API_URL's domain (add it to DAYTONA_ALLOWED_PROXY_DOMAINS if this is an expected regional gateway)"
             ));
         }
         Ok(())
     }
 
-    /// Validates the SSH gateway domain/scope and verifies its DNS-resolved IPs before `ssh`.
-    pub async fn verify_ssh_gateway(&self, host: &str, port: u16) -> Result<(), String> {
-        self.validate_ssh_gateway(host)?;
+    /// Validates the SSH gateway domain/port/scope and verifies its DNS-resolved IPs before
+    /// `ssh`, returning the verified IP to dial directly without DNS-rebinding TOCTOU.
+    pub async fn verify_ssh_gateway(&self, host: &str, port: u16) -> Result<IpAddr, String> {
+        self.validate_ssh_gateway(host, port)?;
         ssh::verify_target_host(host, port, self.derived_scope()).await
     }
 
@@ -589,12 +596,17 @@ impl Daytona {
             .ok_or_else(|| Fault::Failed("Daytona toolbox URL has no host".into()))?;
         let proxy_port = proxy_url.port_or_known_default();
         let api_port = api_url.port_or_known_default();
+        let scheme_default_port = match proxy_url.scheme() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        };
         let exact_origin = proxy_host == self.guard.base_host() && proxy_port == api_port;
         let cloud_proxy = self.is_daytona_cloud()
             && proxy_port == Some(443)
             && is_daytona_cloud_service_host(&proxy_host, "proxy");
         let explicit_proxy = self.allowed_proxies.iter().any(|entry| {
-            entry.host == proxy_host && entry.port.or(api_port) == proxy_port
+            entry.host == proxy_host && entry.port.or(scheme_default_port) == proxy_port
         });
         if !(exact_origin || cloud_proxy || explicit_proxy) {
             return Err(Fault::Failed(format!(
@@ -939,25 +951,31 @@ pub mod tests {
         ] {
             assert!(daytona.toolbox(&host_with(bad)).is_err(), "must reject {bad}");
         }
-        assert!(daytona.validate_ssh_gateway("ssh.app.daytona.io").is_ok());
-        assert!(daytona.validate_ssh_gateway("ssh.app-eu.daytona.io").is_ok());
+        assert!(daytona.validate_ssh_gateway("ssh.app.daytona.io", 22).is_ok());
+        assert!(daytona.validate_ssh_gateway("ssh.app-eu.daytona.io", 2222).is_ok());
         for bad_gw in [
             "evil.example",
             "8080-sb.proxy.app.daytona.io",
             "127.0.0.1",
             "169.254.169.254",
         ] {
-            assert!(daytona.validate_ssh_gateway(bad_gw).is_err(), "must reject {bad_gw}");
+            assert!(
+                daytona.validate_ssh_gateway(bad_gw, 22).is_err(),
+                "must reject {bad_gw}"
+            );
         }
 
-        // Member-configured proxy allowlist enables custom compose & regional proxies.
+        // Member-configured proxy allowlist enables custom compose & regional proxies,
+        // defaulting omitted proxy ports to the scheme default (443/80) even when the API
+        // runs on a custom port, and enforcing explicit SSH gateway ports.
         let compose = Daytona::with_policy(
             "sk".into(),
             Some("http://localhost:3000/api"),
             None,
             Env::default(),
             10,
-            parse_allowed_proxies(Some("proxy.localhost:4000, ssh.localhost")).unwrap(),
+            parse_allowed_proxies(Some("proxy.localhost:4000, default.localhost, ssh.localhost:2222"))
+                .unwrap(),
             Policy::private(),
         )
         .unwrap();
@@ -967,8 +985,15 @@ pub mod tests {
                 .unwrap(),
             "http://proxy.localhost:4000/toolbox/sb_1"
         );
+        assert_eq!(
+            compose
+                .toolbox(&host_with("http://default.localhost/toolbox"))
+                .unwrap(),
+            "http://default.localhost/toolbox/sb_1"
+        );
         assert!(compose.toolbox(&host_with("http://proxy.localhost:9999/toolbox")).is_err());
-        assert!(compose.validate_ssh_gateway("ssh.localhost").is_ok());
+        assert!(compose.validate_ssh_gateway("ssh.localhost", 2222).is_ok());
+        assert!(compose.validate_ssh_gateway("ssh.localhost", 22).is_err());
     }
 
     #[tokio::test]

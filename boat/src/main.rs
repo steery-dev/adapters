@@ -964,11 +964,17 @@ async fn put(boat: &Boat, keys: &ssh::Keys, params: hosts::Put) -> Result<wire::
         .await
         .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
     let scope = boat.derived_scope();
-    ssh::verify_reach(&reach, scope)
+    let verified_ip = ssh::verify_reach(&reach, scope)
         .await
         .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     let argv = keys
-        .argv(id, &reach, scope, &ssh::writing(&path, content.len(), params.mode))
+        .argv(
+            id,
+            &reach,
+            scope,
+            Some(verified_ip),
+            &ssh::writing(&path, content.len(), params.mode),
+        )
         .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     let within = deadline.left().unwrap_or_default();
     ssh::run(&argv, content, within).await.map_err(|why| {
@@ -1002,11 +1008,11 @@ async fn channel(
         .await
         .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
     let scope = boat.derived_scope();
-    ssh::verify_reach(&reach, scope)
+    let verified_ip = ssh::verify_reach(&reach, scope)
         .await
         .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     let argv = keys
-        .argv(id, &reach, scope, &params.command)
+        .argv(id, &reach, scope, Some(verified_ip), &params.command)
         .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     Ok(hosts::Reach::Argv {
         argv,

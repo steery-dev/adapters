@@ -749,7 +749,7 @@ async fn channel(
             one_line(daytona.key(), &format!("Daytona: {why}")),
         )
     })?;
-    daytona
+    let verified_ip = daytona
         .verify_ssh_gateway(&host, port.unwrap_or(22))
         .await
         .map_err(|why| {
@@ -758,7 +758,15 @@ async fn channel(
                 one_line(daytona.key(), &format!("Daytona: {why}")),
             )
         })?;
-    let argv = ssh_argv(folder, &access.token, &host, port, &params.command).map_err(|why| {
+    let argv = ssh_argv(
+        folder,
+        &access.token,
+        &verified_ip.to_string(),
+        &host,
+        port,
+        &params.command,
+    )
+    .map_err(|why| {
         Error::refused(
             refusal::REFUSED,
             one_line(daytona.key(), &format!("Daytona: {why}")),
@@ -772,17 +780,19 @@ async fn channel(
 
 /// Builds a hardened `ssh` argv for Daytona: `-F /dev/null`, `PubkeyAuthentication=no`,
 /// port-invariant `HostKeyAlias=<gateway host>` TOFU pinning in `folder/known_hosts`,
-/// and an explicit `--` option terminator.
+/// dialing `connect_host` (the DNS-verified IP) with an explicit `--` option terminator.
 fn ssh_argv(
     folder: &Path,
     token: &str,
-    host: &str,
+    connect_host: &str,
+    gateway_host: &str,
     port: Option<u16>,
     command: &[String],
 ) -> Result<Vec<String>, String> {
     let token = ssh::validate_user(token, "Daytona SSH access token")?;
-    let host = ssh::validate_host(host)?;
-    let alias = host.trim_end_matches('.').to_ascii_lowercase();
+    let connect_host = ssh::validate_host(connect_host)?;
+    let gateway_host = ssh::validate_host(gateway_host)?;
+    let alias = gateway_host.trim_end_matches('.').to_ascii_lowercase();
     ssh::private_dir(folder)?;
     let known_hosts = folder.join("known_hosts");
     let known_hosts_opt = ssh::path_option("UserKnownHostsFile", &known_hosts)?;
@@ -810,7 +820,7 @@ fn ssh_argv(
         argv.extend(["-p".to_owned(), port.to_string()]);
     }
     argv.push("--".to_owned());
-    argv.push(format!("{token}@{host}"));
+    argv.push(format!("{token}@{connect_host}"));
     argv.push(
         command
             .iter()
@@ -913,6 +923,7 @@ mod tests {
         let argv = ssh_argv(
             &dir,
             "tok_123.abc-4",
+            "1.2.3.4",
             "ssh.app.daytona.io",
             Some(2222),
             &["steery".into(), "host".into(), "attach".into()],
@@ -937,11 +948,19 @@ mod tests {
         );
         assert_eq!(
             &argv[argv.len() - 3..],
-            ["--", "tok_123.abc-4@ssh.app.daytona.io", "steery host attach"]
+            ["--", "tok_123.abc-4@1.2.3.4", "steery host attach"]
         );
         for bad_token in ["", "-oProxyCommand=id", "tok with space", "tok@evil", "tok\nid"] {
             assert!(
-                ssh_argv(&dir, bad_token, "ssh.app.daytona.io", None, &["id".into()]).is_err(),
+                ssh_argv(
+                    &dir,
+                    bad_token,
+                    "1.2.3.4",
+                    "ssh.app.daytona.io",
+                    None,
+                    &["id".into()],
+                )
+                .is_err(),
                 "{bad_token:?}"
             );
         }
