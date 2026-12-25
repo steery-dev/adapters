@@ -1,9 +1,7 @@
-//! The `stream` channel (PROTOCOL.md §5.3): a WebSocket to the server's
-//! `/v1/join/control?host=`, which the server splices to that host's own socket (the
-//! server's `joins.rs`). The host connects the splice to its `serve` afresh, as
-//! `steery host attach` would: whatever command is asked, the channel reaches `serve`, the
-//! only thing a joined host carries. Binary frames are the channel's bytes each way; the
-//! socket closing, from either end, is `stream/closed`, with no exit code.
+//! The `stream` channel (`specs/JOINED-HOSTS.md` §4.2, §6.3; PROTOCOL.md §5.3): one dedicated
+//! WebSocket per channel to `/v1/join/control?host=<host_id>`, which Steery's blind relay splices
+//! 1:1 to the host's `/v1/join/channel?id=<channel_id>` socket. Binary frames carry opaque TLS
+//! 1.3 ciphertext terminated inside `steery` on both ends; this adapter holds zero private keys.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,10 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::server::{CHANGE, Fail, Server, chain, refused};
-
-/// Maximum length of a joined host name (matches `steery_types::HOST_NAME_MAX`).
-const HOST_NAME_MAX: usize = 64;
+use crate::server::{CHANGE, Fail, Server, chain, refused, valid_host_id};
 
 /// How long `stream/close` waits for the server to close the socket after asking it to.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -100,15 +95,15 @@ impl Channels {
             })
     }
 
-    /// `hosts/channel`: a socket spliced to the host's.
+    /// `hosts/channel`: one dedicated WebSocket spliced to the host's `/v1/join/channel`.
     pub async fn channel(
         self: &Arc<Self>,
         server: Arc<Server>,
         asked: Channel,
     ) -> Result<Reach, Error> {
-        if !valid_host_name(&asked.host) {
+        if !valid_host_id(&asked.host) {
             return Err(Error::invalid(
-                "host must be 1-64 ASCII letters, digits, `.`, `_` or `-`, not starting with `.` or `-`",
+                "host must be a 64-character lowercase hex Ed25519 host_id",
             ));
         }
         let socket = join(&server, &asked.host)
@@ -139,7 +134,7 @@ impl Channels {
         Ok(Reach::Stream { stream })
     }
 
-    /// Read the socket until it closes: the host's bytes to the runtime.
+    /// Read the socket until it closes: opaque ciphertext frames back to `steery`.
     async fn read(self: Arc<Self>, open: Arc<Open>, mut source: SplitStream<Socket>) {
         while let Some(message) = source.next().await {
             match message {
@@ -188,7 +183,7 @@ impl Channels {
         open.ended.send_replace(true);
     }
 
-    /// `stream/write`: hand the bytes to the host.
+    /// `stream/write`: forward opaque ciphertext bytes onto this channel's WebSocket.
     pub async fn write(&self, asked: StreamWrite) -> Result<Empty, Error> {
         let open = self.opened(&asked.stream)?;
         let bytes = STANDARD
@@ -203,8 +198,8 @@ impl Channels {
         Ok(Empty {})
     }
 
-    /// `stream/close`: close the socket, which the server tells the host as `close`; one
-    /// the server never answers is dropped with its reader.
+    /// `stream/close`: close this channel's WebSocket, which closes the server's splice to the
+    /// host's channel WebSocket.
     pub async fn close(&self, asked: StreamClose) -> Result<Empty, Error> {
         let open = self.opened(&asked.stream)?;
         if !open.is_ended() {
@@ -248,11 +243,11 @@ impl Channels {
     }
 }
 
-/// Open `/v1/join/control?host=<host>` as the machine. The server refuses `409` with why
-/// for a host whose socket is not open now: its system has not started it.
-async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
+/// Open `/v1/join/control?host=<host_id>` using the active `BridgeLeader` lease's `relay_ticket`.
+/// The server refuses `409` with why for a host whose signaling socket is not open now.
+async fn join(server: &Server, host_id: &str) -> Result<Socket, Fail> {
     let what = "reach the host";
-    let mut url = server.url(&["v1", "join", "control"], &[("host", host)]);
+    let mut url = server.url(&["v1", "join", "control"], &[("host", host_id)]);
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|()| Fail::Other(format!("{what}: no WebSocket URL for {url}")))?;
@@ -261,7 +256,7 @@ async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
         .into_client_request()
         .map_err(|e| Fail::Other(format!("{what}: {}", chain(&e))))?;
     let bearer = HeaderValue::from_str(&server.bearer())
-        .map_err(|_| Fail::Other(format!("{what}: STEERY_KEY is no header value")))?;
+        .map_err(|_| Fail::Other(format!("{what}: STEERY_JOIN_TICKET is no header value")))?;
     request
         .headers_mut()
         .insert(tungstenite::http::header::AUTHORIZATION, bearer);
@@ -283,15 +278,6 @@ async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
             "{what}: the server said nothing in time"
         ))),
     }
-}
-
-fn valid_host_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= HOST_NAME_MAX
-        && !name.starts_with(['.', '-'])
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn socket_fail(what: &str, error: &tungstenite::Error) -> Fail {
@@ -318,18 +304,4 @@ fn closing() -> Error {
 
 fn json<T: serde::Serialize>(value: T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::valid_host_name;
-
-    #[test]
-    fn validates_joined_host_names() {
-        assert!(valid_host_name("ci-runner-7"));
-        assert!(valid_host_name("worker_1.prod"));
-        for bad in ["", ".hidden", "-flag", "a/b", "a b", "a?b=c", &"a".repeat(65)] {
-            assert!(!valid_host_name(bad), "must reject {bad:?}");
-        }
-    }
 }

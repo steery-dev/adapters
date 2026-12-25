@@ -1,14 +1,12 @@
-//! Steery's adapter for hosts that join their machine (specs/JOINED-HOSTS.md §5 in
-//! steery-dev/server; PROTOCOL.md §3.2, §5.2, §5.3).
+//! Steery's adapter for hosts that join their fleet (`specs/JOINED-HOSTS.md` §4.2, §6.3 in
+//! `steery-dev/server`; PROTOCOL.md §3.2, §5.2, §5.3).
 //!
-//! A joined machine's hosts are made, started and stopped by a system of their owner's; each
-//! dials Steery's server with the machine's join token and keeps that socket. This adapter
-//! makes no host: it lists the hosts that joined (`GET /v1/join/hosts`) and carries a
-//! stream to one of them over a WebSocket the server splices to that host's
-//! (`/v1/join/control`). Both are called as the machine, whose URL and key the server hands
-//! the adapter as its settings; a person types none. `hosts/ensure`, `start`, `stop` and
-//! `delete` are methods it does not have: the runtime reads that as an adapter whose hosts
-//! come only from `hosts/list`.
+//! `adapters/joined` is a minimal plain byte pipe carrying zero private keys: it lists joined
+//! hosts (`GET /v1/join/hosts`) by their 64-hex Ed25519 `host_id` and opens one WebSocket per
+//! channel (`GET /v1/join/control?host=<host_id>`) using `STEERY_URL` and `STEERY_JOIN_TICKET`
+//! handed in memory by member control. End-to-end raw-Ed25519 TLS 1.3 is terminated inside
+//! `steery` on both ends. `hosts/ensure`, `start`, `stop` and `delete` are unimplemented
+//! (`-32601`).
 
 mod channel;
 mod server;
@@ -22,7 +20,7 @@ use steery_sdk::wire::{self, Empty};
 use steery_sdk::{Error, Program, method, params as given, refusal, result};
 
 use crate::channel::Channels;
-use crate::server::Server;
+use crate::server::{JoinedHost, Server, valid_host_id};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
@@ -90,8 +88,8 @@ impl Program for Joined {
                 os: wire::Os::Linux,
                 unavailable: None,
             })),
-            // `STEERY_URL` and `STEERY_KEY` are handed by Steery's server, never typed: a
-            // declared setting is one a person is asked for.
+            // `STEERY_URL` and `STEERY_JOIN_TICKET` are handed in memory by member control,
+            // never typed: a declared setting is one a person is asked for.
             settings: Vec::new(),
         })
     }
@@ -111,14 +109,27 @@ impl Program for Joined {
     }
 }
 
-/// The label a joined host carries: the name it joined with.
+/// The display-name label carried beside a joined host's cryptographic `host_id`.
 const NAME_LABEL: &str = "name";
 
-/// Every host that joined, `started` while its socket is open, else `stopped`; only those
-/// carrying every label asked. A host carries no label but its name, so a filter on any
-/// other, the runtime's `steery-machine` among them, finds none without asking the server:
-/// no host here is the runtime's to delete, and a machine's removal, which lists with the
-/// person's settings alone, is never refused for the server's.
+/// Map `/v1/join/hosts` entries into SDK `hosts::Host` records keyed by `host_id`.
+fn map_hosts(joined: Vec<JoinedHost>, wanted_name: Option<&str>) -> hosts::Listed {
+    let hosts = joined
+        .into_iter()
+        .filter(|joined| wanted_name.is_none_or(|name| name == joined.name))
+        .map(|joined| hosts::Host {
+            created_at: u64::try_from(joined.joined_at.timestamp_millis()).unwrap_or(0),
+            state: if joined.online { "started" } else { "stopped" }.into(),
+            labels: [(NAME_LABEL.to_owned(), joined.name)].into(),
+            host: joined.host_id,
+        })
+        .collect();
+    hosts::Listed { hosts }
+}
+
+/// Every host that joined, `started` while its signaling socket is open, else `stopped`; only
+/// those carrying every label asked. A host carries only the `name` label, so a filter on any
+/// other label (such as `steery-machine`) returns empty without querying the server.
 async fn list(
     server: impl FnOnce() -> Result<Arc<Server>, Error>,
     asked: hosts::List,
@@ -128,27 +139,18 @@ async fn list(
         return Ok(hosts::Listed { hosts: Vec::new() });
     }
     let joined = server()?.hosts().await?;
-    let hosts = joined
-        .into_iter()
-        .filter(|joined| {
-            wanted
-                .get(NAME_LABEL)
-                .is_none_or(|name| *name == joined.name)
-        })
-        .map(|joined| hosts::Host {
-            created_at: u64::try_from(joined.joined_at.timestamp_millis()).unwrap_or(0),
-            state: if joined.online { "started" } else { "stopped" }.into(),
-            labels: [(NAME_LABEL.to_owned(), joined.name.clone())].into(),
-            host: joined.name,
-        })
-        .collect();
-    Ok(hosts::Listed { hosts })
+    Ok(map_hosts(
+        joined,
+        wanted.get(NAME_LABEL).map(String::as_str),
+    ))
 }
 
 /// Nothing to keep alive: a joined host's own system decides when it stops.
 fn keepalive(asked: Named) -> Result<Empty, Error> {
-    if asked.host.is_empty() {
-        return Err(Error::invalid("host must be a non-empty string"));
+    if !valid_host_id(&asked.host) {
+        return Err(Error::invalid(
+            "host must be a 64-character lowercase hex Ed25519 host_id",
+        ));
     }
     Ok(Empty {})
 }
@@ -157,8 +159,15 @@ fn keepalive(asked: Named) -> Result<Empty, Error> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use chrono::{DateTime, Utc};
     use steery_sdk::Error;
-    use steery_sdk::wire::hosts;
+    use steery_sdk::wire::hosts::{self, Named};
+
+    use crate::server::JoinedHost;
+
+    fn sample_time() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp")
+    }
 
     #[tokio::test]
     async fn the_runtimes_label_lists_none_without_the_server() {
@@ -182,5 +191,60 @@ mod tests {
         )
         .await;
         assert!(listed.is_err());
+    }
+
+    #[test]
+    fn list_maps_host_id_as_host_and_name_as_label() {
+        let id1 = "a".repeat(64);
+        let id2 = "b".repeat(64);
+        let listed = super::map_hosts(
+            vec![
+                JoinedHost {
+                    host_id: id1.clone(),
+                    name: "runner-1".into(),
+                    online: true,
+                    joined_at: sample_time(),
+                },
+                JoinedHost {
+                    host_id: id2.clone(),
+                    name: "runner-2".into(),
+                    online: false,
+                    joined_at: sample_time(),
+                },
+            ],
+            None,
+        );
+        assert_eq!(listed.hosts.len(), 2);
+        assert_eq!(listed.hosts[0].host, id1);
+        assert_eq!(listed.hosts[0].labels.get("name").map(String::as_str), Some("runner-1"));
+        assert_eq!(listed.hosts[0].state, "started");
+        assert_eq!(listed.hosts[1].host, id2);
+        assert_eq!(listed.hosts[1].state, "stopped");
+
+        let filtered = super::map_hosts(
+            vec![
+                JoinedHost {
+                    host_id: id1.clone(),
+                    name: "runner-1".into(),
+                    online: true,
+                    joined_at: sample_time(),
+                },
+                JoinedHost {
+                    host_id: id2,
+                    name: "runner-1".into(),
+                    online: true,
+                    joined_at: sample_time(),
+                },
+            ],
+            Some("runner-1"),
+        );
+        // Two hosts sharing a display name coexist under distinct Ed25519 host_ids.
+        assert_eq!(filtered.hosts.len(), 2);
+    }
+
+    #[test]
+    fn keepalive_validates_host_id() {
+        assert!(super::keepalive(Named { host: "f".repeat(64) }).is_ok());
+        assert!(super::keepalive(Named { host: "runner-1".into() }).is_err());
     }
 }
