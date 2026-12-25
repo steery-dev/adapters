@@ -3,12 +3,15 @@
 //! `/v1/join` paths, `JoinedHost`) stay in this file.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use steery_sdk::{Error, refusal};
 use url::Url;
+
+use crate::net;
 
 /// How long one request may take, inside the runtime's 60 s (PROTOCOL.md §9).
 pub const CHANGE: Duration = Duration::from_secs(55);
@@ -50,6 +53,7 @@ pub enum Fail {
 /// The settings given in `initialize`, and the client that speaks to the server.
 pub struct Server {
     base: Url,
+    allow_localhost: bool,
     key: String,
     http: reqwest::Client,
 }
@@ -57,6 +61,13 @@ pub struct Server {
 impl Server {
     /// The server `STEERY_URL` and `STEERY_KEY` name; why not, in one line.
     pub fn new(settings: &BTreeMap<String, String>) -> Result<Self, String> {
+        Self::with_policy(settings, net::allow_localhost_from_env())
+    }
+
+    pub(crate) fn with_policy(
+        settings: &BTreeMap<String, String>,
+        allow_localhost: bool,
+    ) -> Result<Self, String> {
         let raw = settings
             .get("STEERY_URL")
             .map(|raw| raw.trim())
@@ -66,10 +77,7 @@ impl Server {
                 "STEERY_URL is not set: Steery's server hands it to a joined machine".into(),
             );
         }
-        let mut base = Url::parse(raw).map_err(|_| format!("STEERY_URL is not a URL: {raw}"))?;
-        if base.scheme() != "http" && base.scheme() != "https" {
-            return Err(format!("STEERY_URL is not http or https: {raw}"));
-        }
+        let mut base = net::validate_url(raw, "STEERY_URL", allow_localhost)?;
         base.set_query(None);
         base.set_fragment(None);
         let key = settings
@@ -80,9 +88,21 @@ impl Server {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT)
             .timeout(CHANGE)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| format!("the HTTP client: {}", chain(&e)))?;
-        Ok(Self { base, key, http })
+        Ok(Self {
+            base,
+            allow_localhost,
+            key,
+            http,
+        })
+    }
+
+    /// Whether explicit localhost dev connections are allowed by the host environment.
+    pub fn allow_localhost(&self) -> bool {
+        self.allow_localhost
     }
 
     /// `path` under the server's root, with `query`.
@@ -188,4 +208,32 @@ pub fn chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_url_enforces_https_and_blocks_ssrf() {
+        let with = |url: &str, allow_localhost: bool| {
+            let settings = BTreeMap::from([
+                ("STEERY_URL".to_owned(), url.to_owned()),
+                ("STEERY_KEY".to_owned(), "sk_test".to_owned()),
+            ]);
+            Server::with_policy(&settings, allow_localhost)
+        };
+        assert!(with("https://steery.dev", false).is_ok());
+        for bad in [
+            "http://steery.dev",
+            "http://127.0.0.1:8080",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "wss://steery.dev",
+        ] {
+            assert!(with(bad, false).is_err(), "must reject {bad}");
+        }
+        assert!(with("http://127.0.0.1:8080", true).is_ok());
+        assert!(with("http://169.254.169.254", true).is_err());
+    }
 }

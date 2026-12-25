@@ -7,6 +7,7 @@
 //! Boat reports a stopped host as `archived`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -14,6 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
+
+use crate::net;
 
 /// Boat's own API, where the person names none.
 pub const DEFAULT_API: &str = "https://boat.dev/api/v1";
@@ -281,11 +284,35 @@ impl Boat {
         environment: Option<String>,
         env: Env,
     ) -> Result<Self, String> {
+        Self::with_policy(
+            key,
+            api,
+            size,
+            environment,
+            env,
+            net::allow_localhost_from_env(),
+        )
+    }
+
+    pub(crate) fn with_policy(
+        key: String,
+        api: Option<&str>,
+        size: Option<String>,
+        environment: Option<String>,
+        env: Env,
+        allow_localhost: bool,
+    ) -> Result<Self, String> {
+        let raw = api.unwrap_or(DEFAULT_API).trim();
+        let mut api_url = net::validate_url(raw, "BOAT_API_URL", allow_localhost)?;
+        api_url.set_query(None);
+        api_url.set_fragment(None);
+        let api = api_url.as_str().trim_end_matches('/').to_owned();
         let http = reqwest::Client::builder()
             .user_agent(concat!("steery-adapter-boat/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| e.to_string())?;
-        let api = api.unwrap_or(DEFAULT_API).trim_end_matches('/').to_owned();
         Ok(Self {
             http,
             api,
@@ -568,7 +595,8 @@ fn host_path(id: &str, action: &str) -> String {
     }
 }
 
-/// Sends `request`; an answer outside 2xx is a fault, with Boat's own code and message.
+/// Sends `request`; an answer outside 2xx is a fault, with Boat's own JSON code and message.
+/// Non-JSON error bodies are stripped so internal or proxy payloads never leak.
 async fn send(request: RequestBuilder) -> Result<Response, Fault> {
     let response = request.send().await.map_err(transport)?;
     let status = response.status();
@@ -577,13 +605,10 @@ async fn send(request: RequestBuilder) -> Result<Response, Fault> {
     }
     let body = response.text().await.unwrap_or_default();
     let (code, message) = said(&body).unwrap_or_else(|| {
-        let reason = status.canonical_reason().unwrap_or("error");
-        let message = if body.trim().is_empty() {
-            reason.to_owned()
-        } else {
-            body
-        };
-        (String::new(), message)
+        (
+            String::new(),
+            status.canonical_reason().unwrap_or("error").to_owned(),
+        )
     });
     Err(fault(status, &code, message))
 }
@@ -694,7 +719,8 @@ pub mod tests {
     }
 
     pub fn boat_at(url: &str) -> Boat {
-        Boat::new("boat_secret".into(), Some(url), None, None, Env::default()).unwrap()
+        Boat::with_policy("boat_secret".into(), Some(url), None, None, Env::default(), true)
+            .unwrap()
     }
 
     async fn fault_of(status: Option<u16>, body: &'static str) -> Fault {
@@ -766,8 +792,42 @@ pub mod tests {
             fault_of(Some(403), r#"{"message":"trial"}"#).await,
             Fault::Failed(_)
         ));
+        assert!(matches!(
+            fault_of(Some(500), "<html>secret internal dump</html>").await,
+            Fault::Failed(line) if line == "Internal Server Error (HTTP 500)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn refuses_redirects_and_disallowed_api_urls() {
         assert!(
-            matches!(fault_of(Some(500), "oops").await, Fault::Failed(line) if line == "oops (HTTP 500)")
+            Boat::with_policy(
+                "boat_secret".into(),
+                Some("http://169.254.169.254/latest"),
+                None,
+                None,
+                Env::default(),
+                false,
+            )
+            .is_err()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        let boat = boat_at(&url);
+        let fault = send(boat.http.get(&url).timeout(Duration::from_millis(300)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&fault, Fault::Failed(line) if line.contains("(HTTP 302)")),
+            "{fault:?}"
         );
     }
 

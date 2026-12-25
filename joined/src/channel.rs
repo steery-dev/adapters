@@ -28,7 +28,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::net;
 use crate::server::{CHANGE, Fail, Server, chain, refused};
+
+/// Maximum length of a joined host name (matches `steery_types::HOST_NAME_MAX`).
+const HOST_NAME_MAX: usize = 64;
 
 /// How long `stream/close` waits for the server to close the socket after asking it to.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -103,8 +107,10 @@ impl Channels {
         server: Arc<Server>,
         asked: Channel,
     ) -> Result<Reach, Error> {
-        if asked.host.is_empty() {
-            return Err(Error::invalid("host must be a non-empty string"));
+        if !valid_host_name(&asked.host) {
+            return Err(Error::invalid(
+                "host must be 1-64 ASCII letters, digits, `.`, `_` or `-`, not starting with `.` or `-`",
+            ));
         }
         let socket = join(&server, &asked.host)
             .await
@@ -251,6 +257,8 @@ async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|()| Fail::Other(format!("{what}: no WebSocket URL for {url}")))?;
+    net::validate_ws(&url, "STEERY_URL", server.allow_localhost())
+        .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
     let mut request = url
         .as_str()
         .into_client_request()
@@ -260,13 +268,31 @@ async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
     request
         .headers_mut()
         .insert(tungstenite::http::header::AUTHORIZATION, bearer);
-    match timeout(CHANGE, tokio_tungstenite::connect_async(request)).await {
-        Ok(Ok((socket, _))) => Ok(socket),
-        Ok(Err(e)) => Err(socket_fail(what, &e)),
+    match timeout(CHANGE, async {
+        let tcp = net::connect_validated(&url, server.allow_localhost())
+            .await
+            .map_err(|e| Fail::Offline(format!("{what}: {e}")))?;
+        tokio_tungstenite::client_async_tls(request, tcp)
+            .await
+            .map(|(socket, _)| socket)
+            .map_err(|e| socket_fail(what, &e))
+    })
+    .await
+    {
+        Ok(result) => result,
         Err(_) => Err(Fail::Offline(format!(
             "{what}: the server said nothing in time"
         ))),
     }
+}
+
+fn valid_host_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= HOST_NAME_MAX
+        && !name.starts_with(['.', '-'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn socket_fail(what: &str, error: &tungstenite::Error) -> Fail {
@@ -293,4 +319,18 @@ fn closing() -> Error {
 
 fn json<T: serde::Serialize>(value: T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_host_name;
+
+    #[test]
+    fn validates_joined_host_names() {
+        assert!(valid_host_name("ci-runner-7"));
+        assert!(valid_host_name("worker_1.prod"));
+        for bad in ["", ".hidden", "-flag", "a/b", "a b", "a?b=c", &"a".repeat(65)] {
+            assert!(!valid_host_name(bad), "must reject {bad:?}");
+        }
+    }
 }

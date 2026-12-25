@@ -11,6 +11,7 @@
 //! come only from `hosts/list`.
 
 mod channel;
+mod net;
 mod server;
 
 use std::io;

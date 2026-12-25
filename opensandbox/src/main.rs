@@ -7,6 +7,7 @@
 //! network setting of the adapter's own.
 
 mod channel;
+mod net;
 mod provider;
 
 use std::collections::{BTreeMap, HashMap};

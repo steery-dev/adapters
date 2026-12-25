@@ -13,6 +13,7 @@
 
 mod api;
 mod image;
+mod net;
 mod ssh;
 
 use std::collections::BTreeMap;

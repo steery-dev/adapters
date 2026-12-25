@@ -10,10 +10,12 @@
 //! `DAYTONA_DISK_GB`: Daytona's default snapshot has 3 GiB, which Steery's programs fill.
 
 mod api;
+mod net;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -66,12 +68,14 @@ async fn main() -> io::Result<()> {
     steery_sdk::serve(|_notifier| Adapter::default()).await
 }
 
-/// The adapter: a Daytona client once `initialize` gave an API key, and none before; and
-/// whether this computer has the OpenSSH client its channels run.
+/// The adapter: a Daytona client once `initialize` gave an API key, and none before;
+/// whether this computer has the OpenSSH client its channels run; and its private config
+/// folder where pinned SSH host keys live.
 #[derive(Default)]
 struct Adapter {
     daytona: OnceLock<Option<Daytona>>,
     ssh: OnceLock<bool>,
+    folder: OnceLock<PathBuf>,
 }
 
 /// Why no channel can be had here: Daytona's runs `ssh` on the controlling computer, and
@@ -130,6 +134,7 @@ impl Program for Adapter {
             None => None,
         };
         let _ = self.daytona.set(daytona);
+        let _ = self.folder.set(params.config.join("adapters").join("daytona"));
         // Said up front (PROTOCOL.md §3.2), so no machine is added where its channel cannot
         // run; the channel and the list still refuse, as the guard where it is used.
         let unavailable = self.reach().err().map(|_| NO_SSH.to_owned());
@@ -219,7 +224,12 @@ impl Program for Adapter {
             method::HOSTS_PUT => result(put(daytona()?, given(params)?).await?),
             method::HOSTS_CHANNEL => {
                 self.reach()?;
-                result(channel(daytona()?, given(params)?).await?)
+                let daytona = daytona()?;
+                let folder = self
+                    .folder
+                    .get()
+                    .ok_or_else(|| Error::invalid("the adapter was not initialized"))?;
+                result(channel(daytona, folder, given(params)?).await?)
             }
             _ => Err(Error::Unknown),
         }
@@ -717,8 +727,12 @@ async fn put(daytona: &Daytona, params: hosts::Put) -> Result<wire::Empty, Error
 }
 
 /// An argv channel: `ssh -T` to Daytona's gateway with a 60-minute access token, running
-/// `command` in the host.
-async fn channel(daytona: &Daytona, params: hosts::Channel) -> Result<hosts::Reach, Error> {
+/// `command` in the host, pinning the gateway's host key on first connect (TOFU).
+async fn channel(
+    daytona: &Daytona,
+    folder: &Path,
+    params: hosts::Channel,
+) -> Result<hosts::Reach, Error> {
     let id = named(&params.host)?;
     if params.command.is_empty() {
         return Err(Error::invalid(
@@ -729,44 +743,173 @@ async fn channel(daytona: &Daytona, params: hosts::Channel) -> Result<hosts::Rea
         .ssh_access(id, SSH_MINUTES, Deadline::after(CHANGE_SECONDS))
         .await
         .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
-    let (host, port) = gateway(access.ssh_command.as_deref().unwrap_or(""));
-    let mut argv: Vec<String> = ["ssh", "-T", "-o", "StrictHostKeyChecking=accept-new"]
-        .map(String::from)
-        .into();
-    if let Some(port) = port {
-        argv.extend(["-p".to_owned(), port]);
-    }
-    argv.push(format!("{}@{host}", access.token));
-    argv.push(
-        params
-            .command
-            .iter()
-            .map(|arg| quote(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    let argv = ssh_argv(folder, &access, &params.command)
+        .map_err(|why| Error::refused(refusal::REFUSED, one_line(daytona.key(), &format!("Daytona: {why}"))))?;
     Ok(hosts::Reach::Argv {
         argv,
         env: BTreeMap::new(),
     })
 }
 
-/// The host and port of the command Daytona means (`ssh <token>@<host>`, with any
-/// `-p <port>`); the docs' host where it names none.
-fn gateway(command: &str) -> (String, Option<String>) {
+/// Validates Daytona's SSH access answer and builds a safe `ssh` argv with TOFU host-key
+/// pinning in `folder/known_hosts` and an explicit `--` option terminator.
+fn ssh_argv(folder: &Path, access: &api::SshAccess, command: &[String]) -> Result<Vec<String>, String> {
+    let token = validate_ssh_user(&access.token)?;
+    let (host, port) = gateway(access.ssh_command.as_deref().unwrap_or(""))?;
+    private_dir(folder)?;
+    let known_hosts = folder.join("known_hosts");
+    let known_hosts_opt = known_hosts_option(&known_hosts)?;
+    let mut argv: Vec<String> = vec![
+        "ssh".into(),
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "GlobalKnownHostsFile=/dev/null".into(),
+        "-o".into(),
+        known_hosts_opt,
+        "-o".into(),
+        "ConnectTimeout=20".into(),
+    ];
+    if let Some(port) = port {
+        argv.extend(["-p".to_owned(), port.to_string()]);
+    }
+    argv.push("--".to_owned());
+    argv.push(format!("{token}@{host}"));
+    argv.push(
+        command
+            .iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    Ok(argv)
+}
+
+/// Validates an SSH username/token: `^[A-Za-z0-9._-]+$` with no leading `-`.
+fn validate_ssh_user(token: &str) -> Result<&str, String> {
+    if token.is_empty() || token.len() > 256 {
+        return Err("SSH access token is empty or too long".into());
+    }
+    if token.starts_with('-')
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("SSH access token contains disallowed characters".into());
+    }
+    Ok(token)
+}
+
+/// Validates an SSH target host as either a non-unspecified IP literal or a strict DNS
+/// hostname (no leading `-`, no whitespace, no control chars, no legacy numeric-IP tricks).
+fn validate_ssh_host(host: &str) -> Result<&str, String> {
+    if host.is_empty() || host.len() > 253 || host.starts_with('-') {
+        return Err(format!("invalid SSH host {host:?}"));
+    }
+    if host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!("invalid SSH host {host:?}"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_unspecified() {
+            return Err(format!("invalid SSH host {host:?}"));
+        }
+        return Ok(host);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() {
+        return Err(format!("invalid SSH host {host:?}"));
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!("invalid SSH host {host:?}"));
+        }
+    }
+    let last = labels[labels.len() - 1];
+    if last.bytes().all(|b| b.is_ascii_digit())
+        || last.starts_with("0x")
+        || last.starts_with("0X")
+    {
+        return Err(format!("invalid SSH host {host:?}"));
+    }
+    Ok(host)
+}
+
+/// `dir`, made where missing, and kept to its owner (0700).
+fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("{} was not made: {e}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("{} was not kept private: {e}", dir.display()))
+}
+
+fn known_hosts_option(path: &Path) -> Result<String, String> {
+    let raw = path.display().to_string();
+    if raw.contains(['"', '\n', '\r', '\0']) {
+        return Err("known_hosts path contains disallowed characters".into());
+    }
+    if raw.chars().any(char::is_whitespace) {
+        Ok(format!("UserKnownHostsFile=\"{raw}\""))
+    } else {
+        Ok(format!("UserKnownHostsFile={raw}"))
+    }
+}
+
+/// The validated host and optional port of the command Daytona means (`ssh <token>@<host>`,
+/// with any `-p <port>`); the docs' host where it names none.
+fn gateway(command: &str) -> Result<(String, Option<u16>), String> {
+    if command.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err("SSH command contains control characters".into());
+    }
     let words: Vec<&str> = command.split_whitespace().collect();
-    let host = words
+    if words.is_empty() {
+        return Ok((SSH_HOST.to_owned(), None));
+    }
+    let host = match words
         .iter()
-        .find_map(|word| word.rsplit_once('@').map(|(_, host)| host))
-        .filter(|host| !host.is_empty())
-        .unwrap_or(SSH_HOST)
-        .to_owned();
-    let port = words
-        .iter()
-        .position(|word| *word == "-p")
-        .and_then(|at| words.get(at + 1))
-        .map(|port| (*port).to_owned());
-    (host, port)
+        .rev()
+        .find_map(|word| {
+            if word.starts_with('-') {
+                return None;
+            }
+            let (user, host) = word.rsplit_once('@')?;
+            if user.is_empty() || user.contains('=') {
+                return None;
+            }
+            Some(host)
+        }) {
+        Some(host) => validate_ssh_host(host)?.to_owned(),
+        None => return Err("SSH command contains no valid destination".into()),
+    };
+    let port = match words.iter().position(|word| *word == "-p") {
+        Some(at) => {
+            let raw = words
+                .get(at + 1)
+                .ok_or_else(|| "SSH command has -p without a port".to_owned())?;
+            let port: u16 = raw
+                .parse()
+                .map_err(|_| format!("invalid SSH port {raw:?}"))?;
+            if port == 0 {
+                return Err("SSH port must be non-zero".into());
+            }
+            Some(port)
+        }
+        None => None,
+    };
+    Ok((host, port))
 }
 
 #[cfg(test)]
@@ -784,14 +927,55 @@ mod tests {
     #[test]
     fn reads_the_gateway_from_daytonas_command() {
         assert_eq!(
-            gateway("ssh tok@ssh.app.daytona.io"),
+            gateway("ssh tok@ssh.app.daytona.io").unwrap(),
             ("ssh.app.daytona.io".into(), None)
         );
         assert_eq!(
-            gateway("ssh -p 2222 tok@gw.example"),
-            ("gw.example".into(), Some("2222".into()))
+            gateway("ssh -p 2222 tok@gw.example").unwrap(),
+            ("gw.example".into(), Some(2222))
         );
-        assert_eq!(gateway(""), (SSH_HOST.into(), None));
+        assert_eq!(gateway("").unwrap(), (SSH_HOST.into(), None));
+        for bad in [
+            "ssh -p notaport tok@gw.example",
+            "ssh -p 0 tok@gw.example",
+            "ssh -p -oProxyCommand=id tok@gw.example",
+            "ssh tok@-oProxyCommand=id",
+            "ssh tok@gw.example\n-oProxyCommand=id",
+        ] {
+            assert!(gateway(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_argv_validates_inputs_terminates_options_and_pins_known_hosts() {
+        let dir =
+            std::env::temp_dir().join(format!("steery-daytona-argv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok = api::SshAccess {
+            token: "tok_123.abc-4".into(),
+            ssh_command: Some("ssh -p 2222 tok_123.abc-4@ssh.app.daytona.io".into()),
+        };
+        let argv = ssh_argv(&dir, &ok, &["steery".into(), "host".into(), "attach".into()]).unwrap();
+        assert_eq!(
+            &argv[argv.len() - 3..],
+            ["--", "tok_123.abc-4@ssh.app.daytona.io", "steery host attach"]
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "StrictHostKeyChecking=accept-new"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "-o" && w[1].starts_with("UserKnownHostsFile="))
+        );
+        for bad_token in ["", "-oProxyCommand=id", "tok with space", "tok@evil", "tok\nid"] {
+            let bad = api::SshAccess {
+                token: bad_token.into(),
+                ssh_command: None,
+            };
+            assert!(ssh_argv(&dir, &bad, &["id".into()]).is_err(), "{bad_token:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -813,8 +997,15 @@ mod tests {
     /// `status` with `body`.
     async fn listed(status: u16, body: &'static str) -> (String, String) {
         let url = api::tests::daytona_answering(Some(status), body).await;
-        let daytona =
-            Daytona::new("sk-secret".into(), Some(&url), None, Env::default(), 10).unwrap();
+        let daytona = Daytona::with_policy(
+            "sk-secret".into(),
+            Some(&url),
+            None,
+            Env::default(),
+            10,
+            true,
+        )
+        .unwrap();
         match list(&daytona, hosts::List { labels: None }).await {
             Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
             other => panic!("{other:?}"),
@@ -849,8 +1040,15 @@ mod tests {
         answers: Vec<(u16, &'static str)>,
     ) -> (Result<hosts::State, Error>, Vec<String>) {
         let (url, seen) = api::tests::daytona_scripted(answers).await;
-        let daytona =
-            Daytona::new("sk-secret".into(), Some(&url), None, Env::default(), 10).unwrap();
+        let daytona = Daytona::with_policy(
+            "sk-secret".into(),
+            Some(&url),
+            None,
+            Env::default(),
+            10,
+            true,
+        )
+        .unwrap();
         let target = hosts::Target { host: "h".into() };
         let answer = start(&daytona, target).await;
         let seen = seen.lock().unwrap().clone();
@@ -946,6 +1144,7 @@ mod tests {
         let without = Adapter {
             daytona: OnceLock::from(None),
             ssh: OnceLock::from(false),
+            ..Adapter::default()
         };
         let refused = |answer: Result<Value, Error>| match answer {
             Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
@@ -967,6 +1166,7 @@ mod tests {
         let with = Adapter {
             daytona: OnceLock::from(None),
             ssh: OnceLock::from(true),
+            ..Adapter::default()
         };
         let (_, line) = refused(with.call(method::HOSTS_CHANNEL, asked).await);
         assert!(line.contains("DAYTONA_API_KEY"), "{line}");
@@ -986,6 +1186,7 @@ mod tests {
             let adapter = Adapter {
                 daytona: OnceLock::new(),
                 ssh: OnceLock::from(ssh),
+                ..Adapter::default()
             };
             match adapter.initialize(&params).unwrap().machine {
                 Some(wire::Machine::Hosts(facts)) => facts.unavailable,

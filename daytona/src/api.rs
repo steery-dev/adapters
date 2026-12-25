@@ -7,13 +7,16 @@
 //! answers it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::{Method, RequestBuilder, Response, StatusCode, multipart};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, multipart};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
+
+use crate::net;
 
 /// Daytona's own API, where the person names none.
 pub const DEFAULT_API: &str = "https://app.daytona.io/api";
@@ -200,6 +203,8 @@ impl Deadline {
 pub struct Daytona {
     http: reqwest::Client,
     api: String,
+    api_url: Url,
+    allow_localhost: bool,
     key: String,
     target: Option<String>,
     env: Env,
@@ -214,17 +219,36 @@ impl Daytona {
         env: Env,
         disk: u32,
     ) -> Result<Self, String> {
+        Self::with_policy(key, api, target, env, disk, net::allow_localhost_from_env())
+    }
+
+    pub(crate) fn with_policy(
+        key: String,
+        api: Option<&str>,
+        target: Option<String>,
+        env: Env,
+        disk: u32,
+        allow_localhost: bool,
+    ) -> Result<Self, String> {
+        let raw = api.unwrap_or(DEFAULT_API).trim();
+        let mut api_url = net::validate_url(raw, "DAYTONA_API_URL", allow_localhost)?;
+        api_url.set_query(None);
+        api_url.set_fragment(None);
+        let api = api_url.as_str().trim_end_matches('/').to_owned();
         let http = reqwest::Client::builder()
             .user_agent(concat!(
                 "steery-adapter-daytona/",
                 env!("CARGO_PKG_VERSION")
             ))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| e.to_string())?;
-        let api = api.unwrap_or(DEFAULT_API).trim_end_matches('/').to_owned();
         Ok(Self {
             http,
             api,
+            api_url,
+            allow_localhost,
             key,
             target,
             env,
@@ -407,14 +431,33 @@ impl Daytona {
         }
     }
 
-    /// The base of `host`'s toolbox API.
+    /// The base of `host`'s toolbox API, constrained to `DAYTONA_API_URL`'s scheme and
+    /// domain before any request carries the Bearer token.
     pub fn toolbox(&self, host: &Host) -> Result<String, Fault> {
         let proxy = host
             .toolbox_proxy_url
             .as_deref()
+            .map(str::trim)
             .filter(|url| !url.is_empty())
             .ok_or_else(|| Fault::Failed(format!("host {} has no toolbox URL", host.id)))?;
-        Ok(format!("{}/{}", proxy.trim_end_matches('/'), host.id))
+        let proxy_url =
+            net::validate_url(proxy, "Daytona toolbox URL", self.allow_localhost)
+                .map_err(Fault::Failed)?;
+        if proxy_url.query().is_some() || proxy_url.fragment().is_some() {
+            return Err(Fault::Failed(
+                "Daytona toolbox URL must not contain query or fragment".into(),
+            ));
+        }
+        if !net::same_domain(&self.api_url, &proxy_url) {
+            return Err(Fault::Failed(
+                "Daytona toolbox URL does not match DAYTONA_API_URL scheme and domain".into(),
+            ));
+        }
+        Ok(format!(
+            "{}/{}",
+            proxy_url.as_str().trim_end_matches('/'),
+            segment(&host.id)
+        ))
     }
 
     /// `POST /files/upload-v2`: `content` as the file `path`.
@@ -470,17 +513,21 @@ impl Daytona {
     }
 }
 
-/// The control plane's path of host `id`, and of its `action` where one is named.
-fn host_path(id: &str, action: &str) -> String {
-    let id: String = id
-        .bytes()
+/// A path segment, percent-encoded.
+fn segment(text: &str) -> String {
+    text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 (byte as char).to_string()
             }
             _ => format!("%{byte:02X}"),
         })
-        .collect();
+        .collect()
+}
+
+/// The control plane's path of host `id`, and of its `action` where one is named.
+fn host_path(id: &str, action: &str) -> String {
+    let id = segment(id);
     if action.is_empty() {
         format!("/sandbox/{id}")
     } else {
@@ -488,7 +535,8 @@ fn host_path(id: &str, action: &str) -> String {
     }
 }
 
-/// Sends `request`; an answer outside 2xx is a fault, with Daytona's own message.
+/// Sends `request`; an answer outside 2xx is a fault, with Daytona's own JSON message.
+/// Non-JSON error bodies are stripped so internal or proxy payloads never leak.
 async fn send(request: RequestBuilder) -> Result<Response, Fault> {
     let response = request.send().await.map_err(transport)?;
     let status = response.status();
@@ -496,14 +544,8 @@ async fn send(request: RequestBuilder) -> Result<Response, Fault> {
         return Ok(response);
     }
     let body = response.text().await.unwrap_or_default();
-    let message = said(&body).unwrap_or_else(|| {
-        let reason = status.canonical_reason().unwrap_or("error");
-        if body.trim().is_empty() {
-            reason.to_owned()
-        } else {
-            body
-        }
-    });
+    let message = said(&body)
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned());
     Err(fault(status, message))
 }
 
@@ -649,9 +691,84 @@ pub mod tests {
 
     async fn fault_of(status: Option<u16>) -> Fault {
         let url = daytona_answering(status, r#"{"message":"said"}"#).await;
-        let daytona = Daytona::new("sk".into(), Some(&url), None, Env::default(), 10).unwrap();
+        let daytona =
+            Daytona::with_policy("sk".into(), Some(&url), None, Env::default(), 10, true).unwrap();
         let request = daytona.request(Method::GET, &url, Duration::from_millis(300));
         send(request).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn strips_raw_non_json_error_bodies_and_does_not_follow_redirects() {
+        let url = daytona_answering(Some(500), "<html>secret internal dump</html>").await;
+        let daytona =
+            Daytona::with_policy("sk".into(), Some(&url), None, Env::default(), 10, true).unwrap();
+        let fault = send(daytona.request(Method::GET, &url, Duration::from_millis(300)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&fault, Fault::Failed(line) if line == "Internal Server Error (HTTP 500)"),
+            "{fault:?}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        let fault = send(daytona.request(Method::GET, &redirect_url, Duration::from_millis(300)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&fault, Fault::Failed(line) if line.contains("(HTTP 302)")),
+            "{fault:?}"
+        );
+    }
+
+    #[test]
+    fn toolbox_rejects_cross_domain_and_http_downgrade() {
+        let daytona = Daytona::with_policy(
+            "sk".into(),
+            Some("https://app.daytona.io/api"),
+            None,
+            Env::default(),
+            10,
+            false,
+        )
+        .unwrap();
+        let host_with = |proxy: &str| Host {
+            id: "sb_1".into(),
+            state: None,
+            labels: None,
+            created_at: None,
+            error_reason: None,
+            recoverable: None,
+            toolbox_proxy_url: Some(proxy.into()),
+        };
+        assert_eq!(
+            daytona
+                .toolbox(&host_with("https://proxy.app.daytona.io/toolbox"))
+                .unwrap(),
+            "https://proxy.app.daytona.io/toolbox/sb_1"
+        );
+        assert_eq!(
+            daytona
+                .toolbox(&host_with("https://proxy.app-eu.daytona.io/toolbox"))
+                .unwrap(),
+            "https://proxy.app-eu.daytona.io/toolbox/sb_1"
+        );
+        for bad in [
+            "https://attacker.example/toolbox",
+            "http://proxy.app.daytona.io/toolbox",
+            "https://169.254.169.254/latest",
+            "https://proxy.app.daytona.io/toolbox?next=evil",
+        ] {
+            assert!(daytona.toolbox(&host_with(bad)).is_err(), "must reject {bad}");
+        }
     }
 
     #[tokio::test]

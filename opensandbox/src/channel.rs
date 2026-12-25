@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::net;
 use crate::provider::{CHANGE, Execd, Fail, Provider, chain};
 
 /// How long `stream/close` gives the command at each step before the next.
@@ -158,7 +159,7 @@ impl Channels {
             .open_pty(&execd, &command)
             .await
             .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
-        let (socket, early) = match join(&execd, &session).await {
+        let (socket, early) = match join(&execd, &session, provider.allow_localhost()).await {
             Ok(joined) => joined,
             Err(fail) => {
                 let _ = provider.delete_pty(&execd, &session).await;
@@ -364,18 +365,27 @@ impl Channels {
 
 /// Join the session's WebSocket and wait for execd's `connected`; binary frames that came
 /// first are kept for the reader.
-async fn join(execd: &Execd, session: &str) -> Result<(Socket, Vec<Message>), Fail> {
+async fn join(
+    execd: &Execd,
+    session: &str,
+    allow_localhost: bool,
+) -> Result<(Socket, Vec<Message>), Fail> {
     let what = "join pty session";
     let mut url = execd.url(&["pty", session, "ws"]);
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|()| Fail::Other(format!("{what}: no WebSocket URL for {url}")))?;
     url.query_pairs_mut().append_pair("pty", "0");
+    net::validate_ws(&url, "execd WebSocket URL", allow_localhost)
+        .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
     let mut request = url
         .as_str()
         .into_client_request()
         .map_err(|e| Fail::Other(format!("{what}: {}", chain(&e))))?;
     for (name, value) in &execd.headers {
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| Fail::Other(format!("{what}: the endpoint names a bad header")))?;
         let value = HeaderValue::from_str(value)
@@ -383,7 +393,10 @@ async fn join(execd: &Execd, session: &str) -> Result<(Socket, Vec<Message>), Fa
         request.headers_mut().insert(name, value);
     }
     let joined = timeout(CHANGE, async {
-        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        let tcp = net::connect_validated(&url, allow_localhost)
+            .await
+            .map_err(|e| Fail::Offline(format!("{what}: {e}")))?;
+        let (mut socket, _) = tokio_tungstenite::client_async_tls(request, tcp)
             .await
             .map_err(|e| socket_fail(what, &e))?;
         let mut early = Vec::new();

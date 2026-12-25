@@ -7,6 +7,7 @@
 //! here is named by Steery's: [`Found`] is a host as the API answers it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, multipart};
@@ -15,6 +16,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use steery_sdk::{Error, refusal};
 use url::Url;
+
+use crate::net;
 
 /// The header the lifecycle API reads its key from.
 const KEY_HEADER: &str = "OPEN-SANDBOX-API-KEY";
@@ -146,6 +149,7 @@ impl Execd {
 pub struct Provider {
     /// The lifecycle API's root, ending in `/v1`.
     api: Url,
+    allow_localhost: bool,
     key: Option<String>,
     http: reqwest::Client,
 }
@@ -153,6 +157,13 @@ pub struct Provider {
 impl Provider {
     /// The provider `OPENSANDBOX_URL` and `OPENSANDBOX_API_KEY` name; why not, in one line.
     pub fn new(settings: &BTreeMap<String, String>) -> Result<Self, String> {
+        Self::with_policy(settings, net::allow_localhost_from_env())
+    }
+
+    pub(crate) fn with_policy(
+        settings: &BTreeMap<String, String>,
+        allow_localhost: bool,
+    ) -> Result<Self, String> {
         let raw = settings
             .get("OPENSANDBOX_URL")
             .map(|raw| raw.trim())
@@ -160,11 +171,7 @@ impl Provider {
         if raw.is_empty() {
             return Err("OPENSANDBOX_URL is not set".into());
         }
-        let mut api =
-            Url::parse(raw).map_err(|_| format!("OPENSANDBOX_URL is not a URL: {raw}"))?;
-        if api.scheme() != "http" && api.scheme() != "https" {
-            return Err(format!("OPENSANDBOX_URL is not http or https: {raw}"));
-        }
+        let mut api = net::validate_url(raw, "OPENSANDBOX_URL", allow_localhost)?;
         let path = api.path().trim_end_matches('/').to_owned();
         api.set_path(&if path.ends_with("/v1") {
             path
@@ -179,9 +186,21 @@ impl Provider {
             .filter(|key| !key.is_empty());
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| format!("the HTTP client: {}", chain(&e)))?;
-        Ok(Self { api, key, http })
+        Ok(Self {
+            api,
+            allow_localhost,
+            key,
+            http,
+        })
+    }
+
+    /// Whether explicit localhost dev connections are allowed by the host environment.
+    pub fn allow_localhost(&self) -> bool {
+        self.allow_localhost
     }
 
     /// The refusal `fail` is; `otherwise` where it is none of not found, key or down. A
@@ -364,15 +383,25 @@ impl Provider {
             .timeout(CHANGE);
         let endpoint: Endpoint = read(what, &self.send(request, what).await?)?;
         let raw = endpoint.endpoint.trim();
-        let raw = if raw.starts_with("http://") || raw.starts_with("https://") {
+        let raw = if raw.contains("://") {
             raw.to_owned()
         } else {
             format!("{}://{raw}", self.api.scheme())
         };
-        let base = Url::parse(&raw)
-            .map_err(|_| Fail::Other(format!("{what}: the endpoint is not a URL: {raw}")))?;
-        let mut headers: Vec<(String, String)> =
-            endpoint.headers.unwrap_or_default().into_iter().collect();
+        let mut base = net::validate_url(&raw, "execd endpoint", self.allow_localhost)
+            .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
+        if self.api.scheme() == "https" && base.scheme() != "https" {
+            return Err(Fail::Other(format!(
+                "{what}: execd endpoint must use https://"
+            )));
+        }
+        base.set_fragment(None);
+        let mut headers: Vec<(String, String)> = endpoint
+            .headers
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
+            .collect();
         headers.sort();
         Ok(Execd { base, headers })
     }
@@ -485,7 +514,8 @@ fn read<T: DeserializeOwned>(what: &str, body: &[u8]) -> Result<T, Fail> {
     serde_json::from_slice(body).map_err(|e| Fail::Other(format!("{what}: unreadable answer: {e}")))
 }
 
-/// A failed answer as one line: the API's `{code, message}` where it gives one.
+/// A failed answer as one line: the API's `{code, message}` where it gives valid JSON.
+/// Raw non-JSON bodies are stripped so internal or proxy payloads never leak.
 fn failure(status: u16, body: &[u8], what: &str) -> String {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
@@ -510,7 +540,7 @@ fn failure(status: u16, body: &[u8], what: &str) -> String {
                 parts.join(": ")
             }
         }
-        Err(_) => text.to_owned(),
+        Err(_) => String::new(),
     };
     if said.is_empty() {
         format!("{what}: HTTP {status}")
@@ -530,7 +560,12 @@ mod tests {
         if let Some(key) = key {
             settings.insert("OPENSANDBOX_API_KEY".into(), key.into());
         }
-        Provider::new(&settings)
+        Provider::with_policy(&settings, true)
+    }
+
+    fn strict_provider(url: &str) -> Result<Provider, String> {
+        let settings = BTreeMap::from([("OPENSANDBOX_URL".to_owned(), url.to_owned())]);
+        Provider::with_policy(&settings, false)
     }
 
     #[test]
@@ -559,6 +594,38 @@ mod tests {
         assert!(provider(" ", None).is_err());
         assert!(provider("localhost:8080", None).is_err());
         assert!(provider("ftp://localhost", None).is_err());
+        for bad in [
+            "http://box.example",
+            "http://localhost:8080",
+            "https://127.0.0.1:8080",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://[fe80::1]",
+        ] {
+            assert!(strict_provider(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn strips_non_json_error_bodies_and_refuses_redirects() {
+        let (word, line) = listed(500, "<html>secret internal dump</html>", true).await;
+        assert_eq!(word, refusal::REFUSED);
+        assert_eq!(line, "OpenSandbox: list hosts: HTTP 500");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        let api = provider(&url, Some("sekrit")).unwrap();
+        let fail = api.listed(&BTreeMap::new()).await.unwrap_err();
+        assert!(matches!(fail, Fail::Http { status: 302, .. }), "{fail:?}");
     }
 
     #[test]
