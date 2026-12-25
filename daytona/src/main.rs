@@ -1306,4 +1306,46 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn channel_reaches_ipv4_only_localhost_gateway_with_toolbox_port_entry() {
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = gateway.local_addr().unwrap().port();
+        let body = format!(
+            r#"{{"token":"tok123","sshCommand":"ssh -p {port} tok123@localhost"}}"#
+        );
+        let api = api::tests::daytona_answering(Some(200), body)
+            .await
+            .replace("127.0.0.1", "localhost");
+        let daytona = Daytona::with_policy(
+            "sk".into(),
+            Some(&api),
+            None,
+            Env::default(),
+            10,
+            api::parse_allowed_proxies(Some("localhost:4000")).unwrap(),
+            steery_adapter_netguard::Policy::private(),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "steery-daytona-localhost-failover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let params: hosts::Channel = serde_json::from_value(serde_json::json!({
+            "host": "sb_1",
+            "command": ["true"]
+        }))
+        .unwrap();
+        let reach = channel(&daytona, &dir, params).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosts::Reach::Argv { argv, .. } = reach else {
+            panic!("expected argv");
+        };
+        assert!(argv.contains(&"HostKeyAlias=localhost".to_owned()), "{argv:?}");
+        assert!(argv.contains(&port.to_string()), "{argv:?}");
+        assert_eq!(argv[argv.len() - 3], "--");
+        assert_eq!(argv[argv.len() - 2], "tok123@127.0.0.1");
+        drop(gateway);
+    }
 }

@@ -119,7 +119,7 @@ impl Guard {
     /// `OPENSANDBOX_URL`, `STEERY_URL`) under `policy`.
     pub fn new(raw: &str, label: &str, policy: Policy) -> Result<Self, String> {
         let proxy_hosts = if policy.allow_proxy {
-            configured_proxy_hosts()
+            configured_proxy_hosts()?
         } else {
             Vec::new()
         };
@@ -132,6 +132,9 @@ impl Guard {
         policy: Policy,
         proxy_hosts: Vec<String>,
     ) -> Result<Self, String> {
+        for host in &proxy_hosts {
+            validate_proxy_host(host, "configured HTTP proxy")?;
+        }
         let scope = if policy.allow_private {
             NetScope::AllowPrivate
         } else {
@@ -199,6 +202,12 @@ impl Guard {
         if self.base_url.scheme() == "https" && url.scheme() != "https" {
             return Err(format!("{label} must use https://"));
         }
+        // The resolver's proxy exemption is keyed by hostname: only a proxy dial may use it.
+        if scope == NetScope::PublicOnly
+            && normalized_host(&url).is_some_and(|host| self.proxy_hosts.contains(&host))
+        {
+            return Err(format!("{label} targets the configured HTTP proxy"));
+        }
         Ok(url)
     }
 
@@ -247,19 +256,44 @@ fn update_base_private(flag: &AtomicBool, addrs: &[SocketAddr]) {
     flag.store(all_private, Ordering::Release);
 }
 
-fn configured_proxy_hosts() -> Vec<String> {
+fn configured_proxy_hosts() -> Result<Vec<String>, String> {
     let mut hosts = Vec::new();
     for var in PROXY_ENV_VARS {
         let Ok(raw) = std::env::var(var) else {
             continue;
         };
-        if let Some(host) = extract_proxy_host(&raw)
+        if let Some(host) = parse_proxy_host(&raw, var)?
             && !hosts.contains(&host)
         {
             hosts.push(host);
         }
     }
-    hosts
+    Ok(hosts)
+}
+
+fn parse_proxy_host(raw: &str, label: &str) -> Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let host = extract_proxy_host(raw)
+        .ok_or_else(|| format!("{label} is not a valid proxy URL"))?;
+    validate_proxy_host(&host, label)?;
+    Ok(Some(host))
+}
+
+fn validate_proxy_host(host: &str, label: &str) -> Result<(), String> {
+    if let Some(ip) = parse_host_ip(host) {
+        if classify_ip(ip) == IpKind::AlwaysBlocked {
+            return Err(format!("{label} targets a disallowed IP address"));
+        }
+        return Ok(());
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if METADATA_HOSTS.contains(&lower.as_str()) {
+        return Err(format!("{label} targets a blocked metadata host"));
+    }
+    Ok(())
 }
 
 fn extract_proxy_host(raw: &str) -> Option<String> {
@@ -750,5 +784,82 @@ mod tests {
         .unwrap();
         let localhost_name: Name = "localhost".parse().unwrap();
         assert!(without_proxy.dns_resolver().resolve(localhost_name).await.is_err());
+    }
+
+    #[test]
+    fn derived_url_rejects_configured_proxy_hostname_under_public_scope() {
+        for allow_private in [false, true] {
+            let policy = Policy {
+                allow_private,
+                allow_proxy: true,
+            };
+            let guard = Guard::with_proxy_hosts(
+                "https://api.example.com/api",
+                "URL",
+                policy,
+                vec!["localtest.me".to_owned()],
+            )
+            .unwrap();
+            assert_eq!(guard.derived_scope(), NetScope::PublicOnly);
+            let err = guard
+                .validate_derived_url("https://localtest.me:8443/x", "execd endpoint")
+                .unwrap_err();
+            assert!(err.contains("configured HTTP proxy"), "{err}");
+            assert!(
+                guard
+                    .validate_derived_url("https://localtest.me./x", "execd endpoint")
+                    .is_err()
+            );
+            assert!(
+                guard
+                    .validate_derived_url("https://other.example.com/x", "execd endpoint")
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn configured_proxy_rejects_always_blocked_ips_and_metadata_hosts() {
+        assert_eq!(parse_proxy_host("", "HTTPS_PROXY").unwrap(), None);
+        assert_eq!(
+            parse_proxy_host("http://127.0.0.1:8888", "HTTPS_PROXY")
+                .unwrap()
+                .as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            parse_proxy_host("socks5h://proxy.corp.local:1080", "ALL_PROXY")
+                .unwrap()
+                .as_deref(),
+            Some("proxy.corp.local")
+        );
+        for bad in [
+            "http://169.254.169.254:80",
+            "169.254.169.254:80",
+            "http://168.63.129.16:80",
+            "http://0.0.0.0:8080",
+            "http://[fd00:ec2::254]:80",
+            "http://[::ffff:169.254.169.254]:80",
+            "http://[fe80::1]:80",
+            "http://metadata.google.internal:80",
+        ] {
+            assert!(
+                parse_proxy_host(bad, "HTTPS_PROXY").is_err(),
+                "must reject proxy {bad}"
+            );
+        }
+        let policy = Policy {
+            allow_private: false,
+            allow_proxy: true,
+        };
+        assert!(
+            Guard::with_proxy_hosts(
+                "https://api.example.com/api",
+                "URL",
+                policy,
+                vec!["169.254.169.254".to_owned()],
+            )
+            .is_err()
+        );
     }
 }

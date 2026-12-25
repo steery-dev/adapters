@@ -24,6 +24,9 @@ const ALLOWED_KEY_TYPES: &[&str] = &[
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
+/// Bound on each address tried where a host resolves to several.
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Validates an SSH username or access token: `^[A-Za-z0-9._-]+$` with no leading `-`.
@@ -95,17 +98,29 @@ pub fn validate_target_host(host: &str, scope: NetScope) -> Result<&str, String>
 }
 
 /// Validates an SSH host syntactically, applies `scope`, and verifies every DNS-resolved
-/// IP against `scope`, returning a verified IP address so `ssh` dials it directly with no
-/// DNS-rebinding TOCTOU window.
+/// IP against `scope`, returning the first reachable verified IP so `ssh` dials it directly
+/// with no DNS-rebinding TOCTOU window and preserves multi-address failover.
 pub async fn verify_target_host(host: &str, port: u16, scope: NetScope) -> Result<IpAddr, String> {
     validate_target_host(host, scope)?;
     let addrs = resolve_checked(host, port, scope)
         .await
         .map_err(|e| format!("SSH host {host:?}: {e}"))?;
-    addrs
-        .first()
-        .map(std::net::SocketAddr::ip)
-        .ok_or_else(|| format!("SSH host {host:?}: DNS lookup returned no addresses"))
+    pick_reachable_addr(host, &addrs).await
+}
+
+async fn pick_reachable_addr(host: &str, addrs: &[std::net::SocketAddr]) -> Result<IpAddr, String> {
+    if let [only] = addrs {
+        return Ok(only.ip());
+    }
+    let mut last = "DNS lookup returned no addresses".to_owned();
+    for addr in addrs {
+        match tokio::time::timeout(DIAL_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(_)) => return Ok(addr.ip()),
+            Ok(Err(err)) => last = format!("{addr}: {err}"),
+            Err(_) => last = format!("{addr}: no answer in {} s", DIAL_TIMEOUT.as_secs()),
+        }
+    }
+    Err(format!("SSH host {host:?}: {last}"))
 }
 
 /// Validates a single-line `<key-type> <base64>[ <comment>]` SSH host key, parses the
@@ -450,5 +465,33 @@ mod tests {
         assert!(validate_target_host("10.0.0.5", NetScope::AllowPrivate).is_ok());
         assert!(validate_target_host("169.254.169.254", NetScope::AllowPrivate).is_err());
         assert!(validate_target_host("168.63.129.16", NetScope::AllowPrivate).is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_address_ssh_probe_fails_over_to_reachable_address() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let closed_addr = {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+
+        // Multi-address list with an unreachable first address fails over to the live one.
+        let picked = pick_reachable_addr("ssh.example", &[closed_addr, live_addr])
+            .await
+            .unwrap();
+        assert_eq!(picked, live_addr.ip());
+
+        // When all candidate addresses refuse, probing returns an error naming the host.
+        let err = pick_reachable_addr("ssh.example", &[closed_addr, closed_addr])
+            .await
+            .unwrap_err();
+        assert!(err.contains("ssh.example"), "{err}");
+
+        // End-to-end dual-stack `localhost` failover onto an IPv4-only listener.
+        let got = verify_target_host("localhost", live_addr.port(), NetScope::AllowPrivate)
+            .await
+            .unwrap();
+        assert_eq!(got, live_addr.ip());
     }
 }

@@ -8,7 +8,7 @@ description = "Shared network-boundary SSRF guards, validated HTTP/WebSocket dia
 [features]
 default = []
 ws = ["tokio/net"]
-ssh = ["dep:base64", "dep:sha2"]
+ssh = ["dep:base64", "dep:sha2", "tokio/net", "tokio/time"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }

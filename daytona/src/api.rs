@@ -368,15 +368,13 @@ impl Daytona {
             host.trim_end_matches('.').to_ascii_lowercase()
         };
         let api_host = self.guard.base_host();
-        let allowed = if self.allowed_proxies.iter().any(|entry| entry.host == lower) {
-            self.allowed_proxies
+        let allowed = lower == api_host
+            || (parse_host_ip(api_host).is_none() && lower == format!("ssh.{api_host}"))
+            || (self.is_daytona_cloud() && is_daytona_cloud_service_host(&lower, "ssh"))
+            || self
+                .allowed_proxies
                 .iter()
-                .any(|entry| entry.host == lower && entry.port.is_none_or(|p| p == port))
-        } else {
-            lower == api_host
-                || (parse_host_ip(api_host).is_none() && lower == format!("ssh.{api_host}"))
-                || (self.is_daytona_cloud() && is_daytona_cloud_service_host(&lower, "ssh"))
-        };
+                .any(|entry| entry.host == lower && entry.port.is_none_or(|p| p == port));
         if !allowed {
             return Err(format!(
                 "Daytona SSH gateway {host:?} (port {port}) is outside DAYTONA_API_URL's domain (add it to DAYTONA_ALLOWED_PROXY_DOMAINS if this is an expected regional gateway)"
@@ -780,7 +778,8 @@ pub mod tests {
 
     /// A Daytona on localhost that answers every request with `status` and `body`, or,
     /// where `status` is none, takes every request and never answers. Its URL.
-    pub async fn daytona_answering(status: Option<u16>, body: &'static str) -> String {
+    pub async fn daytona_answering(status: Option<u16>, body: impl Into<String>) -> String {
+        let body = body.into();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -974,11 +973,19 @@ pub mod tests {
             None,
             Env::default(),
             10,
-            parse_allowed_proxies(Some("proxy.localhost:4000, default.localhost, ssh.localhost:2222"))
-                .unwrap(),
+            parse_allowed_proxies(Some(
+                "localhost:4000, proxy.localhost:4000, default.localhost, gw.localhost:2222",
+            ))
+            .unwrap(),
             Policy::private(),
         )
         .unwrap();
+        assert_eq!(
+            compose
+                .toolbox(&host_with("http://localhost:4000/toolbox"))
+                .unwrap(),
+            "http://localhost:4000/toolbox/sb_1"
+        );
         assert_eq!(
             compose
                 .toolbox(&host_with("http://proxy.localhost:4000/toolbox"))
@@ -992,8 +999,13 @@ pub mod tests {
             "http://default.localhost/toolbox/sb_1"
         );
         assert!(compose.toolbox(&host_with("http://proxy.localhost:9999/toolbox")).is_err());
-        assert!(compose.validate_ssh_gateway("ssh.localhost", 2222).is_ok());
-        assert!(compose.validate_ssh_gateway("ssh.localhost", 22).is_err());
+        // Extra toolbox entry on `localhost:4000` must not mask default SSH on `localhost`.
+        assert!(compose.validate_ssh_gateway("localhost", 22).is_ok());
+        assert!(compose.validate_ssh_gateway("localhost", 2222).is_ok());
+        assert!(compose.validate_ssh_gateway("ssh.localhost", 22).is_ok());
+        // Non-default gateway host enforces its configured port.
+        assert!(compose.validate_ssh_gateway("gw.localhost", 2222).is_ok());
+        assert!(compose.validate_ssh_gateway("gw.localhost", 22).is_err());
     }
 
     #[tokio::test]
