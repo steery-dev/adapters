@@ -882,9 +882,19 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "steery-adapter-netguard",
  "steery-sdk",
  "tokio",
  "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
+name = "steery-adapter-netguard"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "tokio",
  "url",
 ]
 

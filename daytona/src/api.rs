@@ -7,16 +7,100 @@
 //! answers it.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, multipart};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, multipart};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use steery_adapter_netguard::{Guard, NetScope, Policy, normalized_host, parse_host_ip, ssh};
 use tokio::time::Instant;
 
-use crate::net;
+/// Optional member-configured extra host (or `host:port`) allowed for Daytona toolbox
+/// proxies and SSH gateways (`DAYTONA_ALLOWED_PROXY_DOMAINS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedProxy {
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+/// Parses `DAYTONA_ALLOWED_PROXY_DOMAINS`: comma- or whitespace-separated `host` or
+/// `host:port` (or `[ipv6]:port`) entries.
+pub fn parse_allowed_proxies(raw: Option<&str>) -> Result<Vec<AllowedProxy>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+    {
+        if entry.contains("://") || entry.contains(['/', '?', '#', '@', '*']) {
+            return Err(format!(
+                "DAYTONA_ALLOWED_PROXY_DOMAINS entry {entry:?} must be host or host:port without scheme, path, or wildcard"
+            ));
+        }
+        let (host, port) = if let Some(rest) = entry.strip_prefix('[') {
+            let (ipv6, tail) = rest.split_once(']').ok_or_else(|| {
+                format!("DAYTONA_ALLOWED_PROXY_DOMAINS entry {entry:?} has unclosed '['")
+            })?;
+            let port = match tail {
+                "" => None,
+                t => {
+                    let p: u16 = t
+                        .strip_prefix(':')
+                        .and_then(|p| p.parse().ok())
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| {
+                            format!("DAYTONA_ALLOWED_PROXY_DOMAINS entry {entry:?} has invalid port")
+                        })?;
+                    Some(p)
+                }
+            };
+            (ipv6, port)
+        } else if let Some((h, p)) = entry.rsplit_once(':') {
+            if h.contains(':') {
+                // Bare IPv6 address without port.
+                (entry, None)
+            } else {
+                let port: u16 = p.parse().ok().filter(|&port| port > 0).ok_or_else(|| {
+                    format!("DAYTONA_ALLOWED_PROXY_DOMAINS entry {entry:?} has invalid port")
+                })?;
+                (h, Some(port))
+            }
+        } else {
+            (entry, None)
+        };
+        ssh::validate_host(host).map_err(|_| {
+            format!("DAYTONA_ALLOWED_PROXY_DOMAINS entry {entry:?} has an invalid host")
+        })?;
+        let host = if let Some(ip) = parse_host_ip(host) {
+            ip.to_string()
+        } else {
+            host.trim_end_matches('.').to_ascii_lowercase()
+        };
+        out.push(AllowedProxy { host, port });
+    }
+    Ok(out)
+}
+
+/// Whether `host` is a strict Daytona Cloud service subdomain under `.daytona.io`
+/// (`<prefix>.daytona.io`, `<prefix>.<region>.daytona.io`, or `<prefix>-<region>.<app>.daytona.io`),
+/// excluding arbitrary user sandbox subdomains such as `8080-sb.proxy.app.daytona.io`.
+fn is_daytona_cloud_service_host(host: &str, prefix: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if !(3..=4).contains(&labels.len()) {
+        return false;
+    }
+    if labels[labels.len() - 2] != "daytona" || labels[labels.len() - 1] != "io" {
+        return false;
+    }
+    let first = labels[0];
+    first == prefix
+        || first
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1)
+}
 
 /// Daytona's own API, where the person names none.
 pub const DEFAULT_API: &str = "https://app.daytona.io/api";
@@ -203,8 +287,8 @@ impl Deadline {
 pub struct Daytona {
     http: reqwest::Client,
     api: String,
-    api_url: Url,
-    allow_localhost: bool,
+    guard: Guard,
+    allowed_proxies: Vec<AllowedProxy>,
     key: String,
     target: Option<String>,
     env: Env,
@@ -218,8 +302,17 @@ impl Daytona {
         target: Option<String>,
         env: Env,
         disk: u32,
+        allowed_proxies: Vec<AllowedProxy>,
     ) -> Result<Self, String> {
-        Self::with_policy(key, api, target, env, disk, net::allow_localhost_from_env())
+        Self::with_policy(
+            key,
+            api,
+            target,
+            env,
+            disk,
+            allowed_proxies,
+            Policy::from_env(),
+        )
     }
 
     pub(crate) fn with_policy(
@@ -228,32 +321,68 @@ impl Daytona {
         target: Option<String>,
         env: Env,
         disk: u32,
-        allow_localhost: bool,
+        allowed_proxies: Vec<AllowedProxy>,
+        policy: Policy,
     ) -> Result<Self, String> {
         let raw = api.unwrap_or(DEFAULT_API).trim();
-        let mut api_url = net::validate_url(raw, "DAYTONA_API_URL", allow_localhost)?;
-        api_url.set_query(None);
-        api_url.set_fragment(None);
-        let api = api_url.as_str().trim_end_matches('/').to_owned();
-        let http = reqwest::Client::builder()
+        let guard = Guard::new(raw, "DAYTONA_API_URL", policy)?;
+        let api = guard.base_url().as_str().trim_end_matches('/').to_owned();
+        let http = guard
+            .client_builder()
             .user_agent(concat!(
                 "steery-adapter-daytona/",
                 env!("CARGO_PKG_VERSION")
             ))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
             http,
             api,
-            api_url,
-            allow_localhost,
+            guard,
+            allowed_proxies,
             key,
             target,
             env,
             disk,
         })
+    }
+
+    /// Whether this client targets Daytona Cloud (`*.daytona.io`).
+    pub fn is_daytona_cloud(&self) -> bool {
+        self.guard.base_host().ends_with(".daytona.io")
+    }
+
+    /// Network scope for secondary URLs and SSH targets returned by Daytona.
+    pub fn derived_scope(&self) -> NetScope {
+        self.guard.derived_scope()
+    }
+
+    /// Validates an SSH gateway host returned by Daytona against the derived-URL scope and
+    /// the same strict domain policy used for `toolbox_proxy_url`.
+    pub fn validate_ssh_gateway(&self, host: &str) -> Result<(), String> {
+        ssh::validate_target_host(host, self.derived_scope())?;
+        let lower = if let Some(ip) = parse_host_ip(host) {
+            ip.to_string()
+        } else {
+            host.trim_end_matches('.').to_ascii_lowercase()
+        };
+        let api_host = self.guard.base_host();
+        let allowed = lower == api_host
+            || (parse_host_ip(api_host).is_none() && lower == format!("ssh.{api_host}"))
+            || (self.is_daytona_cloud() && is_daytona_cloud_service_host(&lower, "ssh"))
+            || self.allowed_proxies.iter().any(|entry| entry.host == lower);
+        if !allowed {
+            return Err(format!(
+                "Daytona SSH gateway {host:?} is outside DAYTONA_API_URL's domain (add it to DAYTONA_ALLOWED_PROXY_DOMAINS if this is an expected regional gateway)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates the SSH gateway domain/scope and verifies its DNS-resolved IPs before `ssh`.
+    pub async fn verify_ssh_gateway(&self, host: &str, port: u16) -> Result<(), String> {
+        self.validate_ssh_gateway(host)?;
+        ssh::verify_target_host(host, port, self.derived_scope()).await
     }
 
     /// The API key, to keep out of every line.
@@ -431,8 +560,9 @@ impl Daytona {
         }
     }
 
-    /// The base of `host`'s toolbox API, constrained to `DAYTONA_API_URL`'s scheme and
-    /// domain before any request carries the Bearer token.
+    /// The base of `host`'s toolbox API, constrained to `DAYTONA_API_URL`'s exact origin,
+    /// strict Daytona Cloud regional proxy (`proxy.<region>.daytona.io:443`), or explicit
+    /// `DAYTONA_ALLOWED_PROXY_DOMAINS` before any request carries the Bearer token.
     pub fn toolbox(&self, host: &Host) -> Result<String, Fault> {
         let proxy = host
             .toolbox_proxy_url
@@ -440,18 +570,36 @@ impl Daytona {
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .ok_or_else(|| Fault::Failed(format!("host {} has no toolbox URL", host.id)))?;
-        let proxy_url =
-            net::validate_url(proxy, "Daytona toolbox URL", self.allow_localhost)
-                .map_err(Fault::Failed)?;
+        let proxy_url = self
+            .guard
+            .validate_derived_url(proxy, "Daytona toolbox URL")
+            .map_err(Fault::Failed)?;
         if proxy_url.query().is_some() || proxy_url.fragment().is_some() {
             return Err(Fault::Failed(
                 "Daytona toolbox URL must not contain query or fragment".into(),
             ));
         }
-        if !net::same_domain(&self.api_url, &proxy_url) {
+        let api_url = self.guard.base_url();
+        if proxy_url.scheme() != api_url.scheme() {
             return Err(Fault::Failed(
-                "Daytona toolbox URL does not match DAYTONA_API_URL scheme and domain".into(),
+                "Daytona toolbox URL scheme does not match DAYTONA_API_URL".into(),
             ));
+        }
+        let proxy_host = normalized_host(&proxy_url)
+            .ok_or_else(|| Fault::Failed("Daytona toolbox URL has no host".into()))?;
+        let proxy_port = proxy_url.port_or_known_default();
+        let api_port = api_url.port_or_known_default();
+        let exact_origin = proxy_host == self.guard.base_host() && proxy_port == api_port;
+        let cloud_proxy = self.is_daytona_cloud()
+            && proxy_port == Some(443)
+            && is_daytona_cloud_service_host(&proxy_host, "proxy");
+        let explicit_proxy = self.allowed_proxies.iter().any(|entry| {
+            entry.host == proxy_host && entry.port.or(api_port) == proxy_port
+        });
+        if !(exact_origin || cloud_proxy || explicit_proxy) {
+            return Err(Fault::Failed(format!(
+                "Daytona toolbox URL {proxy_host} does not match DAYTONA_API_URL origin or Daytona proxy domain (configure DAYTONA_ALLOWED_PROXY_DOMAINS for a custom proxy)"
+            )));
         }
         Ok(format!(
             "{}/{}",
@@ -691,8 +839,16 @@ pub mod tests {
 
     async fn fault_of(status: Option<u16>) -> Fault {
         let url = daytona_answering(status, r#"{"message":"said"}"#).await;
-        let daytona =
-            Daytona::with_policy("sk".into(), Some(&url), None, Env::default(), 10, true).unwrap();
+        let daytona = Daytona::with_policy(
+            "sk".into(),
+            Some(&url),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
         let request = daytona.request(Method::GET, &url, Duration::from_millis(300));
         send(request).await.unwrap_err()
     }
@@ -700,8 +856,16 @@ pub mod tests {
     #[tokio::test]
     async fn strips_raw_non_json_error_bodies_and_does_not_follow_redirects() {
         let url = daytona_answering(Some(500), "<html>secret internal dump</html>").await;
-        let daytona =
-            Daytona::with_policy("sk".into(), Some(&url), None, Env::default(), 10, true).unwrap();
+        let daytona = Daytona::with_policy(
+            "sk".into(),
+            Some(&url),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
         let fault = send(daytona.request(Method::GET, &url, Duration::from_millis(300)))
             .await
             .unwrap_err();
@@ -730,14 +894,15 @@ pub mod tests {
     }
 
     #[test]
-    fn toolbox_rejects_cross_domain_and_http_downgrade() {
+    fn toolbox_and_ssh_gateway_enforce_strict_origin_and_allowlist() {
         let daytona = Daytona::with_policy(
             "sk".into(),
             Some("https://app.daytona.io/api"),
             None,
             Env::default(),
             10,
-            false,
+            Vec::new(),
+            Policy::private(),
         )
         .unwrap();
         let host_with = |proxy: &str| Host {
@@ -763,12 +928,47 @@ pub mod tests {
         );
         for bad in [
             "https://attacker.example/toolbox",
+            "https://8080-sb.proxy.app.daytona.io/toolbox",
+            "https://proxy.app.daytona.io:8443/toolbox",
+            "https://app.daytona.io:8443/toolbox",
+            "https://evil.daytona.io/toolbox",
             "http://proxy.app.daytona.io/toolbox",
+            "https://127.0.0.1/toolbox",
             "https://169.254.169.254/latest",
             "https://proxy.app.daytona.io/toolbox?next=evil",
         ] {
             assert!(daytona.toolbox(&host_with(bad)).is_err(), "must reject {bad}");
         }
+        assert!(daytona.validate_ssh_gateway("ssh.app.daytona.io").is_ok());
+        assert!(daytona.validate_ssh_gateway("ssh.app-eu.daytona.io").is_ok());
+        for bad_gw in [
+            "evil.example",
+            "8080-sb.proxy.app.daytona.io",
+            "127.0.0.1",
+            "169.254.169.254",
+        ] {
+            assert!(daytona.validate_ssh_gateway(bad_gw).is_err(), "must reject {bad_gw}");
+        }
+
+        // Member-configured proxy allowlist enables custom compose & regional proxies.
+        let compose = Daytona::with_policy(
+            "sk".into(),
+            Some("http://localhost:3000/api"),
+            None,
+            Env::default(),
+            10,
+            parse_allowed_proxies(Some("proxy.localhost:4000, ssh.localhost")).unwrap(),
+            Policy::private(),
+        )
+        .unwrap();
+        assert_eq!(
+            compose
+                .toolbox(&host_with("http://proxy.localhost:4000/toolbox"))
+                .unwrap(),
+            "http://proxy.localhost:4000/toolbox/sb_1"
+        );
+        assert!(compose.toolbox(&host_with("http://proxy.localhost:9999/toolbox")).is_err());
+        assert!(compose.validate_ssh_gateway("ssh.localhost").is_ok());
     }
 
     #[tokio::test]

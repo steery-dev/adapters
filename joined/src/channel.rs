@@ -28,7 +28,6 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::net;
 use crate::server::{CHANGE, Fail, Server, chain, refused};
 
 /// Maximum length of a joined host name (matches `steery_types::HOST_NAME_MAX`).
@@ -257,8 +256,6 @@ async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|()| Fail::Other(format!("{what}: no WebSocket URL for {url}")))?;
-    net::validate_ws(&url, "STEERY_URL", server.allow_localhost())
-        .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
     let mut request = url
         .as_str()
         .into_client_request()
@@ -269,7 +266,9 @@ async fn join(server: &Server, host: &str) -> Result<Socket, Fail> {
         .headers_mut()
         .insert(tungstenite::http::header::AUTHORIZATION, bearer);
     match timeout(CHANGE, async {
-        let tcp = net::connect_validated(&url, server.allow_localhost())
+        let tcp = server
+            .guard()
+            .connect_ws(&url, "STEERY_URL")
             .await
             .map_err(|e| Fail::Offline(format!("{what}: {e}")))?;
         tokio_tungstenite::client_async_tls(request, tcp)

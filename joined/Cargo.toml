@@ -7,6 +7,7 @@ description = "Steery's adapter for hosts that join their machine: it lists the 
 
 [dependencies]
 steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v25.0.1" }
+steery-adapter-netguard = { path = "../netguard", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

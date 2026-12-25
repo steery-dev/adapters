@@ -7,17 +7,15 @@
 //! here is named by Steery's: [`Found`] is a host as the API answers it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, multipart};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use steery_adapter_netguard::{Guard, Policy};
 use steery_sdk::{Error, refusal};
 use url::Url;
-
-use crate::net;
 
 /// The header the lifecycle API reads its key from.
 const KEY_HEADER: &str = "OPEN-SANDBOX-API-KEY";
@@ -149,7 +147,7 @@ impl Execd {
 pub struct Provider {
     /// The lifecycle API's root, ending in `/v1`.
     api: Url,
-    allow_localhost: bool,
+    guard: Guard,
     key: Option<String>,
     http: reqwest::Client,
 }
@@ -157,12 +155,12 @@ pub struct Provider {
 impl Provider {
     /// The provider `OPENSANDBOX_URL` and `OPENSANDBOX_API_KEY` name; why not, in one line.
     pub fn new(settings: &BTreeMap<String, String>) -> Result<Self, String> {
-        Self::with_policy(settings, net::allow_localhost_from_env())
+        Self::with_policy(settings, Policy::from_env())
     }
 
     pub(crate) fn with_policy(
         settings: &BTreeMap<String, String>,
-        allow_localhost: bool,
+        policy: Policy,
     ) -> Result<Self, String> {
         let raw = settings
             .get("OPENSANDBOX_URL")
@@ -171,36 +169,34 @@ impl Provider {
         if raw.is_empty() {
             return Err("OPENSANDBOX_URL is not set".into());
         }
-        let mut api = net::validate_url(raw, "OPENSANDBOX_URL", allow_localhost)?;
+        let guard = Guard::new(raw, "OPENSANDBOX_URL", policy)?;
+        let mut api = guard.base_url().clone();
         let path = api.path().trim_end_matches('/').to_owned();
         api.set_path(&if path.ends_with("/v1") {
             path
         } else {
             format!("{path}/v1")
         });
-        api.set_query(None);
-        api.set_fragment(None);
         let key = settings
             .get("OPENSANDBOX_API_KEY")
             .map(|key| key.trim().to_owned())
             .filter(|key| !key.is_empty());
-        let http = reqwest::Client::builder()
+        let http = guard
+            .client_builder()
             .connect_timeout(CONNECT)
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| format!("the HTTP client: {}", chain(&e)))?;
         Ok(Self {
             api,
-            allow_localhost,
+            guard,
             key,
             http,
         })
     }
 
-    /// Whether explicit localhost dev connections are allowed by the host environment.
-    pub fn allow_localhost(&self) -> bool {
-        self.allow_localhost
+    /// Network guard shared with WebSocket channel dials.
+    pub fn guard(&self) -> &Guard {
+        &self.guard
     }
 
     /// The refusal `fail` is; `otherwise` where it is none of not found, key or down. A
@@ -388,20 +384,21 @@ impl Provider {
         } else {
             format!("{}://{raw}", self.api.scheme())
         };
-        let mut base = net::validate_url(&raw, "execd endpoint", self.allow_localhost)
+        let mut base = self
+            .guard
+            .validate_derived_url(&raw, "execd endpoint")
             .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
-        if self.api.scheme() == "https" && base.scheme() != "https" {
+        base.set_fragment(None);
+        let mut headers: Vec<(String, String)> =
+            endpoint.headers.unwrap_or_default().into_iter().collect();
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
             return Err(Fail::Other(format!(
-                "{what}: execd endpoint must use https://"
+                "{what}: execd endpoint must not override Host header"
             )));
         }
-        base.set_fragment(None);
-        let mut headers: Vec<(String, String)> = endpoint
-            .headers
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
-            .collect();
         headers.sort();
         Ok(Execd { base, headers })
     }
@@ -560,12 +557,12 @@ mod tests {
         if let Some(key) = key {
             settings.insert("OPENSANDBOX_API_KEY".into(), key.into());
         }
-        Provider::with_policy(&settings, true)
+        Provider::with_policy(&settings, Policy::private())
     }
 
     fn strict_provider(url: &str) -> Result<Provider, String> {
         let settings = BTreeMap::from([("OPENSANDBOX_URL".to_owned(), url.to_owned())]);
-        Provider::with_policy(&settings, false)
+        Provider::with_policy(&settings, Policy::strict())
     }
 
     #[test]
@@ -626,6 +623,18 @@ mod tests {
         let api = provider(&url, Some("sekrit")).unwrap();
         let fail = api.listed(&BTreeMap::new()).await.unwrap_err();
         assert!(matches!(fail, Fail::Http { status: 302, .. }), "{fail:?}");
+    }
+
+    #[tokio::test]
+    async fn execd_rejects_host_header_override() {
+        let url = answering(
+            Some(200),
+            r#"{"endpoint":"127.0.0.1:44772","headers":{"Host":"evil.example"}}"#,
+        )
+        .await;
+        let api = provider(&url, None).unwrap();
+        let err = api.execd("sb1").await.unwrap_err();
+        assert!(err.said().contains("Host header"), "{}", err.said());
     }
 
     #[test]

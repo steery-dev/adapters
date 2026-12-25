@@ -7,16 +7,14 @@
 //! Boat reports a stopped host as `archived`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use steery_adapter_netguard::{Guard, NetScope, Policy};
 use tokio::time::Instant;
-
-use crate::net;
 
 /// Boat's own API, where the person names none.
 pub const DEFAULT_API: &str = "https://boat.dev/api/v1";
@@ -270,6 +268,7 @@ impl Deadline {
 pub struct Boat {
     http: reqwest::Client,
     api: String,
+    guard: Guard,
     key: String,
     size: Option<String>,
     environment: Option<String>,
@@ -284,14 +283,7 @@ impl Boat {
         environment: Option<String>,
         env: Env,
     ) -> Result<Self, String> {
-        Self::with_policy(
-            key,
-            api,
-            size,
-            environment,
-            env,
-            net::allow_localhost_from_env(),
-        )
+        Self::with_policy(key, api, size, environment, env, Policy::from_env())
     }
 
     pub(crate) fn with_policy(
@@ -300,27 +292,30 @@ impl Boat {
         size: Option<String>,
         environment: Option<String>,
         env: Env,
-        allow_localhost: bool,
+        policy: Policy,
     ) -> Result<Self, String> {
         let raw = api.unwrap_or(DEFAULT_API).trim();
-        let mut api_url = net::validate_url(raw, "BOAT_API_URL", allow_localhost)?;
-        api_url.set_query(None);
-        api_url.set_fragment(None);
-        let api = api_url.as_str().trim_end_matches('/').to_owned();
-        let http = reqwest::Client::builder()
+        let guard = Guard::new(raw, "BOAT_API_URL", policy)?;
+        let api = guard.base_url().as_str().trim_end_matches('/').to_owned();
+        let http = guard
+            .client_builder()
             .user_agent(concat!("steery-adapter-boat/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(net::SafeDnsResolver::new(allow_localhost)))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
             http,
             api,
+            guard,
             key,
             size,
             environment,
             env,
         })
+    }
+
+    /// Network scope for secondary SSH targets returned by Boat.
+    pub fn derived_scope(&self) -> NetScope {
+        self.guard.derived_scope()
     }
 
     /// The API key, to keep out of every line.
@@ -719,8 +714,15 @@ pub mod tests {
     }
 
     pub fn boat_at(url: &str) -> Boat {
-        Boat::with_policy("boat_secret".into(), Some(url), None, None, Env::default(), true)
-            .unwrap()
+        Boat::with_policy(
+            "boat_secret".into(),
+            Some(url),
+            None,
+            None,
+            Env::default(),
+            Policy::private(),
+        )
+        .unwrap()
     }
 
     async fn fault_of(status: Option<u16>, body: &'static str) -> Fault {
@@ -807,7 +809,7 @@ pub mod tests {
                 None,
                 None,
                 Env::default(),
-                false,
+                Policy::strict(),
             )
             .is_err()
         );

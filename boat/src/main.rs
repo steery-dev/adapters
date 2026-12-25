@@ -13,7 +13,6 @@
 
 mod api;
 mod image;
-mod net;
 mod ssh;
 
 use std::collections::BTreeMap;
@@ -261,7 +260,9 @@ impl Program for Adapter {
             method::HOSTS_ENSURE => result(ensure(boat()?, &self.building, given(params)?).await?),
             method::HOSTS_START => result(start(boat()?, given(params)?).await?),
             method::HOSTS_STOP => result(stop(boat()?, given(params)?).await?),
-            method::HOSTS_DELETE => result(delete(boat()?, given(params)?).await?),
+            method::HOSTS_DELETE => {
+                result(delete(boat()?, self.folder.get().map(PathBuf::as_path), given(params)?).await?)
+            }
             method::HOSTS_KEEPALIVE => result(keepalive(boat()?, given(params)?).await?),
             method::HOSTS_EXPOSE => result(expose(boat()?, given(params)?).await?),
             method::HOSTS_PUT => {
@@ -894,8 +895,13 @@ async fn stop(boat: &Boat, params: hosts::Target) -> Result<hosts::State, Error>
     Ok(hosts::State { state })
 }
 
-/// Deletes the host and its disk, and waits until Boat no longer has it.
-async fn delete(boat: &Boat, params: hosts::Target) -> Result<hosts::State, Error> {
+/// Deletes the host and its disk, removes its pinned SSH host key, and waits until Boat no
+/// longer has it.
+async fn delete(
+    boat: &Boat,
+    folder: Option<&Path>,
+    params: hosts::Target,
+) -> Result<hosts::State, Error> {
     let id = named(&params.host)?;
     let deadline = Deadline::after(CHANGE_SECONDS);
     let deleted = async {
@@ -906,6 +912,9 @@ async fn delete(boat: &Boat, params: hosts::Target) -> Result<hosts::State, Erro
     let state = deleted
         .await
         .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+    if let Some(folder) = folder {
+        steery_adapter_netguard::ssh::remove_pin(folder, id);
+    }
     Ok(hosts::State { state })
 }
 
@@ -954,8 +963,12 @@ async fn put(boat: &Boat, keys: &ssh::Keys, params: hosts::Put) -> Result<wire::
         .ssh(id, &keys.public, deadline)
         .await
         .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+    let scope = boat.derived_scope();
+    ssh::verify_reach(&reach, scope)
+        .await
+        .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     let argv = keys
-        .argv(id, &reach, &ssh::writing(&path, content.len(), params.mode))
+        .argv(id, &reach, scope, &ssh::writing(&path, content.len(), params.mode))
         .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     let within = deadline.left().unwrap_or_default();
     ssh::run(&argv, content, within).await.map_err(|why| {
@@ -988,8 +1001,12 @@ async fn channel(
         .ssh(id, &keys.public, Deadline::after(CHANGE_SECONDS))
         .await
         .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+    let scope = boat.derived_scope();
+    ssh::verify_reach(&reach, scope)
+        .await
+        .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     let argv = keys
-        .argv(id, &reach, &params.command)
+        .argv(id, &reach, scope, &params.command)
         .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
     Ok(hosts::Reach::Argv {
         argv,
