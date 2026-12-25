@@ -21,8 +21,8 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -30,6 +30,14 @@ use crate::server::{CHANGE, Fail, Server, chain, refused, valid_host_id};
 
 /// How long `stream/close` waits for the server to close the socket after asking it to.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Maximum WebSocket frame and message size (4 MiB, matching relay `FRAME_MAX`).
+const WS_FRAME_MAX: usize = 4 * 1024 * 1024;
+
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(WS_FRAME_MAX))
+        .max_frame_size(Some(WS_FRAME_MAX))
+}
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -266,7 +274,7 @@ async fn join(server: &Server, host_id: &str) -> Result<Socket, Fail> {
             .connect_ws(&url, "STEERY_URL")
             .await
             .map_err(|e| Fail::Offline(format!("{what}: {e}")))?;
-        tokio_tungstenite::client_async_tls(request, tcp)
+        tokio_tungstenite::client_async_tls_with_config(request, tcp, Some(ws_config()), None)
             .await
             .map(|(socket, _)| socket)
             .map_err(|e| socket_fail(what, &e))
@@ -304,4 +312,40 @@ fn closing() -> Error {
 
 fn json<T: serde::Serialize>(value: T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ws_config_bounds_message_and_frame_size_to_4_mib() {
+        let cfg = ws_config();
+        assert_eq!(cfg.max_message_size, Some(WS_FRAME_MAX));
+        assert_eq!(cfg.max_frame_size, Some(WS_FRAME_MAX));
+
+        // Prove a live client rejects a single binary message exceeding 4 MiB.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let oversized = vec![0xABu8; WS_FRAME_MAX + 1];
+            let _ = ws.send(Message::Binary(oversized.into())).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let url = format!("ws://{addr}/v1/join/control");
+        let (mut client, _) =
+            tokio_tungstenite::client_async_with_config(url, tcp, Some(ws_config()))
+                .await
+                .unwrap();
+        let got = client.next().await.expect("expected error frame");
+        assert!(
+            matches!(got, Err(tungstenite::Error::Capacity(_))),
+            "oversized WS message must fail with Capacity error, got: {got:?}"
+        );
+        drop(client);
+        let _ = server_task.await;
+    }
 }

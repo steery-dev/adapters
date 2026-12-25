@@ -482,32 +482,35 @@ to every host.
 
 ## joined
 
-`joined/` provides `hosts` for a machine whose hosts join it (`initialize` answers
+`joined/` provides `hosts` for a fleet whose hosts join it (`initialize` answers
 `machine: {provides: "hosts", keeps: "filesystem", idle: "none", optional: ["keepalive"],
 channel: "stream", os: "linux"}`, label *Your own hosts*). Each host is made, started and
-stopped by its owner's own system, runs `steery host join` with the machine's join token,
-and keeps a socket open to Steery's server (`specs/JOINED-HOSTS.md` in steery-dev/server).
-The adapter reaches those hosts only through that server, as the machine:
+stopped by its owner's own system, runs `steery host join` with a pinned `sj2` join token,
+and keeps a signaling socket open to Steery's blind relay (`specs/JOINED-HOSTS.md` in
+steery-dev/server). Member control runs this adapter on an enrolled member computer as a
+plain byte pipe carrying zero private keys; mutual raw-Ed25519 TLS 1.3 is terminated inside
+`steery` on both ends:
 
-- `hosts/list`: `GET /v1/join/hosts`, each host that ever joined, by the name it joined
-  with: `state` `started` while its socket is open, else `stopped`; `created_at` when it
-  first joined; its one label `name`. A filter on any other label, the runtime's
-  `steery-machine` among them, lists none without asking the server, so removing the
-  machine deletes nothing.
-- `hosts/channel` is a `stream` channel: a WebSocket to `/v1/join/control?host=<name>`,
-  which the server splices to the host's socket; the host connects it to its `serve`.
-  Binary frames are the bytes each way; the socket closing, from either end, is
+- `hosts/list`: `GET /v1/join/hosts`, each host that joined, keyed by its 64-char lowercase
+  hex Ed25519 `host_id`: `state` `started` while its socket is open, else `stopped`;
+  `created_at` when it first joined; its one label `name`. A filter on any other label, the
+  runtime's `steery-machine` among them, lists none without asking the server, so removing
+  the machine deletes nothing.
+- `hosts/channel` is a `stream` channel: one dedicated WebSocket per channel to
+  `/v1/join/control?host=<host_id>`, which the relay splices to the host's per-channel
+  WebSocket (`/v1/join/channel?id=<channel_id>`). Binary frames (bounded at 4 MiB) carry
+  opaque TLS 1.3 ciphertext each way; the socket closing, from either end, is
   `stream/closed`, with no exit code. A host whose socket is not open is refused `offline`
-  with the server's line ("<name> is offline: its system starts it").
+  with the server's line.
 - `hosts/keepalive` answers `{}`: the host's own system decides when it stops.
 - `hosts/ensure`, `start`, `stop`, `delete` and the rest are methods it does not have
   (`unknown method`): the runtime then adopts hosts from `hosts/list` alone and makes,
   starts and stops none.
 
-It declares no setting: Steery's server hands it `STEERY_URL` and `STEERY_KEY` (the
-machine's own key) where it runs the machine. Errors read as `not-found` (HTTP 404),
-`offline` (not reached, HTTP 502–504, no answer in time, or the host not joined), or
-`refused`, each line the server's own message without the key. Build and check it:
+It declares no setting: member control hands it `STEERY_URL` and `STEERY_JOIN_TICKET` (the
+active `BridgeLeader` lease ticket, minted once per epoch) in RAM. Errors read as `not-found`
+(HTTP 404), `offline` (not reached, HTTP 502–504, no answer in time, or the host not joined),
+or `refused`, each line the server's own message without the ticket. Build and check it:
 
 ```sh
 cd joined && cargo build && cargo clippy && cargo test

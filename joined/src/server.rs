@@ -20,6 +20,8 @@ pub const CHANGE: Duration = Duration::from_secs(55);
 const CONNECT: Duration = Duration::from_secs(10);
 /// The longest line a refusal carries.
 const LINE: usize = 300;
+/// Maximum HTTP response body accepted from `/v1/join/hosts` (2 MiB).
+const HOSTS_BODY_MAX: usize = 2 * 1024 * 1024;
 
 /// A host that joined the fleet, as `GET /v1/join/hosts` answers it.
 #[derive(Debug, Deserialize)]
@@ -139,7 +141,7 @@ impl Server {
                 .await
                 .map_err(|e| sending(what, &e))?;
             let status = response.status();
-            let body = response.bytes().await.map_err(|e| sending(what, &e))?;
+            let body = read_bounded_body(what, response, HOSTS_BODY_MAX).await?;
             if !status.is_success() {
                 return Err(Fail::Http {
                     status: status.as_u16(),
@@ -186,6 +188,31 @@ impl Server {
             text
         }
     }
+}
+
+/// Read an HTTP response body up to `max_bytes`, refusing oversized replies before buffering.
+async fn read_bounded_body(
+    what: &str,
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Fail> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(Fail::Other(format!(
+            "{what}: server response exceeded {max_bytes} byte limit"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| sending(what, &e))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Fail::Other(format!(
+                "{what}: server response exceeded {max_bytes} byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// `what` refused with HTTP `status`: the server's own message where it gave one.
@@ -296,5 +323,41 @@ mod tests {
         ] {
             assert!(!valid_host_id(bad), "must reject {bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn hosts_refuses_oversized_response_body() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let body = vec![b' '; HOSTS_BODY_MAX + 64];
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        });
+
+        let settings = BTreeMap::from([
+            ("STEERY_URL".to_owned(), format!("http://{addr}")),
+            (
+                "STEERY_JOIN_TICKET".to_owned(),
+                "ticket-live-epoch".to_owned(),
+            ),
+        ]);
+        let server = Server::with_policy(&settings, Policy::private()).unwrap();
+        let err = server
+            .hosts()
+            .await
+            .expect_err("must reject oversized host-list HTTP body");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("byte limit"), "unexpected error: {msg}");
+        let _ = server_task.await;
     }
 }
