@@ -890,6 +890,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "steery-adapter-netguard"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "steery-adapter-opensandbox"
 version = "0.1.0"
 dependencies = [
@@ -899,6 +908,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "steery-adapter-netguard",
  "steery-sdk",
  "tokio",
  "tokio-tungstenite",

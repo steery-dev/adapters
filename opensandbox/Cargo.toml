@@ -7,6 +7,7 @@ description = "Steery's adapter for OpenSandbox: it makes, starts, pauses and de
 
 [dependencies]
 steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v25.0.1" }
+steery-adapter-netguard = { path = "../netguard", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["now", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

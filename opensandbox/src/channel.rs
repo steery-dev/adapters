@@ -30,6 +30,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use steery_adapter_netguard::Guard;
+
 use crate::provider::{CHANGE, Execd, Fail, Provider, chain};
 
 /// How long `stream/close` gives the command at each step before the next.
@@ -158,7 +160,7 @@ impl Channels {
             .open_pty(&execd, &command)
             .await
             .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
-        let (socket, early) = match join(&execd, &session).await {
+        let (socket, early) = match join(&execd, &session, provider.guard()).await {
             Ok(joined) => joined,
             Err(fail) => {
                 let _ = provider.delete_pty(&execd, &session).await;
@@ -364,7 +366,11 @@ impl Channels {
 
 /// Join the session's WebSocket and wait for execd's `connected`; binary frames that came
 /// first are kept for the reader.
-async fn join(execd: &Execd, session: &str) -> Result<(Socket, Vec<Message>), Fail> {
+async fn join(
+    execd: &Execd,
+    session: &str,
+    guard: &Guard,
+) -> Result<(Socket, Vec<Message>), Fail> {
     let what = "join pty session";
     let mut url = execd.url(&["pty", session, "ws"]);
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -383,7 +389,11 @@ async fn join(execd: &Execd, session: &str) -> Result<(Socket, Vec<Message>), Fa
         request.headers_mut().insert(name, value);
     }
     let joined = timeout(CHANGE, async {
-        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        let tcp = guard
+            .connect_ws(&url, "execd WebSocket URL")
+            .await
+            .map_err(|e| Fail::Offline(format!("{what}: {e}")))?;
+        let (mut socket, _) = tokio_tungstenite::client_async_tls(request, tcp)
             .await
             .map_err(|e| socket_fail(what, &e))?;
         let mut early = Vec::new();

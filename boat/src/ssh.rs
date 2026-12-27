@@ -1,11 +1,15 @@
 //! How this computer reaches a host on Boat: OpenSSH, with a key of the adapter's own that
 //! Boat lets into each host it reaches (`POST /sandboxes/{id}/sshkey`), to the address Boat
-//! answers, the host's key pinned as Boat answers it. A channel is that `ssh` running the
-//! runtime's command; a file is written by one, carrying its bytes on standard input.
+//! answers, the host's key pinned on first connect (TOFU) under a collision-free
+//! `HostKeyAlias`. A channel is that `ssh` running the runtime's command; a file is written
+//! by one, carrying its bytes on standard input.
 
+use std::net::{IpAddr, Ipv6Addr};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use steery_adapter_netguard::{NetScope, ssh};
 use steery_sdk::start::{Command, Stdio};
 use tokio::io::AsyncWriteExt as _;
 
@@ -24,7 +28,7 @@ pub struct Keys {
 impl Keys {
     /// The key pair in `dir`, made there with `ssh-keygen` where there is none.
     pub fn at(dir: &Path) -> Result<Self, String> {
-        private_dir(dir)?;
+        ssh::private_dir(dir)?;
         let private = dir.join("id_ed25519");
         let public = dir.join("id_ed25519.pub");
         if !private.exists() || !public.exists() {
@@ -51,6 +55,8 @@ impl Keys {
                 ));
             }
         }
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("the adapter's private key was not kept private: {e}"))?;
         let public = std::fs::read_to_string(&public)
             .map_err(|e| {
                 format!(
@@ -67,38 +73,53 @@ impl Keys {
         })
     }
 
-    /// Pins the host key Boat answered for host `id`, in a file of that host's own, and
-    /// answers the command that runs `command` in it over `ssh`.
-    pub fn argv(&self, id: &str, reach: &Ssh, command: &[String]) -> Result<Vec<String>, String> {
-        let (host, port) = address(reach)?;
-        let known = self.dir.join("known_hosts");
-        private_dir(&known)?;
-        let file = known.join(file_name(id));
-        let named = if port == 22 {
-            host.clone()
-        } else {
-            format!("[{host}]:{port}")
+    /// Atomically pins the host key Boat answered for host `id` on first connect (TOFU,
+    /// refusing any silent host-key swap) under a SHA-256 `HostKeyAlias`, isolates OpenSSH
+    /// from `~/.ssh/config` (`-F /dev/null`), and answers the `ssh` command dialing
+    /// `verified_ip` directly (or `address(reach, scope)` when `None`) with no DNS TOCTOU.
+    pub fn argv(
+        &self,
+        id: &str,
+        reach: &Ssh,
+        scope: NetScope,
+        verified_ip: Option<IpAddr>,
+        command: &[String],
+    ) -> Result<Vec<String>, String> {
+        let ssh_user = ssh::validate_user(&reach.ssh_user, "Boat's SSH user")?;
+        let (host, port) = address(reach, scope)?;
+        let connect_host = match verified_ip {
+            Some(ip) => {
+                let ip_str = ip.to_string();
+                ssh::validate_target_host(&ip_str, scope)?;
+                ip_str
+            }
+            None => host,
         };
-        std::fs::write(&file, format!("{named} {}\n", reach.host_key.trim())).map_err(|e| {
-            format!(
-                "the host key of {id} was not written to {}: {e}",
-                file.display()
-            )
-        })?;
-        let mut argv: Vec<String> = vec!["ssh".into(), "-T".into(), "-i".into()];
-        argv.push(self.private.display().to_string());
+        let host_key = ssh::validate_host_key(&reach.host_key)?;
+        let known = self.dir.join("known_hosts");
+        ssh::private_dir(&known)?;
+        let (pin_name, alias) = ssh::host_key_alias("steery-boat", id)?;
+        let file = known.join(pin_name);
+        ssh::pin_host_key(&file, id, &alias, &host_key)?;
+        let identity_opt = ssh::path_option("IdentityFile", &self.private)?;
+        let known_hosts_opt = ssh::path_option("UserKnownHostsFile", &file)?;
+        let mut argv: Vec<String> = vec!["ssh".into(), "-F".into(), "/dev/null".into(), "-T".into()];
         for option in [
+            identity_opt,
             "IdentitiesOnly=yes".to_owned(),
             "BatchMode=yes".to_owned(),
             "StrictHostKeyChecking=yes".to_owned(),
-            format!("UserKnownHostsFile={}", file.display()),
+            "GlobalKnownHostsFile=/dev/null".to_owned(),
+            format!("HostKeyAlias={alias}"),
+            known_hosts_opt,
             "ConnectTimeout=20".to_owned(),
             "LogLevel=ERROR".to_owned(),
         ] {
             argv.extend(["-o".to_owned(), option]);
         }
         argv.extend(["-p".to_owned(), port.to_string()]);
-        argv.push(format!("{}@{host}", reach.ssh_user));
+        argv.push("--".to_owned());
+        argv.push(format!("{ssh_user}@{connect_host}"));
         argv.push(
             command
                 .iter()
@@ -110,47 +131,43 @@ impl Keys {
     }
 }
 
-/// The host and port to reach: the forwarded IPv4 endpoint where Boat names one, else the
-/// machine's own address on port 22.
-fn address(reach: &Ssh) -> Result<(String, u16), String> {
+/// Validates Boat's SSH target address against `scope` and verifies its DNS-resolved IPs,
+/// returning a verified `IpAddr` to dial directly with no DNS-rebinding TOCTOU.
+pub async fn verify_reach(reach: &Ssh, scope: NetScope) -> Result<IpAddr, String> {
+    let (host, port) = address(reach, scope)?;
+    ssh::verify_target_host(&host, port, scope).await
+}
+
+/// The validated host and port to reach: the forwarded IPv4 endpoint where Boat names one,
+/// else the machine's own address on port 22.
+pub fn address(reach: &Ssh, scope: NetScope) -> Result<(String, u16), String> {
     if let Some(endpoint) = reach.ssh_endpoint.as_deref().filter(|e| !e.is_empty()) {
-        let (host, port) = endpoint
+        let (host_part, port) = endpoint
             .rsplit_once(':')
             .ok_or_else(|| format!("Boat's SSH endpoint {endpoint} names no port"))?;
-        let port = port
+        let port: u16 = port
             .parse()
             .map_err(|_| format!("Boat's SSH endpoint {endpoint} names no port"))?;
-        return Ok((host.trim_matches(['[', ']']).to_owned(), port));
+        if port == 0 {
+            return Err(format!("Boat's SSH endpoint {endpoint} names port 0"));
+        }
+        let host = if let Some(inner) = host_part
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let _ip: Ipv6Addr = inner
+                .parse()
+                .map_err(|_| format!("Boat's SSH endpoint {endpoint} has an invalid IPv6 host"))?;
+            ssh::validate_target_host(inner, scope)?.to_owned()
+        } else {
+            ssh::validate_target_host(host_part, scope)?.to_owned()
+        };
+        return Ok((host, port));
     }
     match reach.machine_ip.as_deref().filter(|ip| !ip.is_empty()) {
-        Some(ip) => Ok((ip.to_owned(), 22)),
+        Some(ip) => Ok((ssh::validate_target_host(ip, scope)?.to_owned(), 22)),
         None => Err("Boat named no address for the host's SSH server: is it running?".to_owned()),
     }
-}
-
-/// A host id as a file name: its letters, digits, `-` and `_`.
-fn file_name(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// `dir`, made where missing, and kept to its owner (0700).
-fn private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| format!("{} was not made: {e}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("{} was not kept private: {e}", dir.display()))
 }
 
 /// The command that writes `length` bytes from its standard input to `path` with `mode`:
@@ -217,12 +234,17 @@ pub async fn run(argv: &[String], input: Vec<u8>, within: Duration) -> Result<()
 mod tests {
     use super::*;
 
+    const TEST_KEY_1: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsNpqIr3RU3sC+JBURm+b5x1L2k+zp0KbLhnmdAcikf";
+    const TEST_KEY_2: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ419sgD/KMhlOOqU3wiXmMqgyWyCF4S2nFD8h5WwGFt";
+
     fn reach(endpoint: Option<&str>, ip: Option<&str>) -> Ssh {
         Ssh {
             ssh_user: "user".into(),
             machine_ip: ip.map(str::to_owned),
             ssh_endpoint: endpoint.map(str::to_owned),
-            host_key: "ssh-ed25519 AAAAkey".into(),
+            host_key: TEST_KEY_1.into(),
         }
     }
 
@@ -235,19 +257,31 @@ mod tests {
     #[test]
     fn reaches_the_forwarded_endpoint_where_boat_names_one_else_the_machine() {
         assert_eq!(
-            address(&reach(Some("51.254.44.205:19036"), Some("2001:db8::24"))).unwrap(),
+            address(
+                &reach(Some("51.254.44.205:19036"), Some("2606:4700:4700::24")),
+                NetScope::PublicOnly
+            )
+            .unwrap(),
             ("51.254.44.205".into(), 19036)
         );
         assert_eq!(
-            address(&reach(None, Some("2001:db8::24"))).unwrap(),
-            ("2001:db8::24".into(), 22)
+            address(&reach(None, Some("2606:4700:4700::24")), NetScope::PublicOnly).unwrap(),
+            ("2606:4700:4700::24".into(), 22)
         );
-        assert!(address(&reach(None, None)).is_err());
-        assert!(address(&reach(Some("51.254.44.205"), None)).is_err());
+        assert!(address(&reach(None, None), NetScope::PublicOnly).is_err());
+        assert!(address(&reach(Some("51.254.44.205"), None), NetScope::PublicOnly).is_err());
+        // Private, loopback, link-local, metadata, and documentation IPs are rejected under PublicOnly.
+        for bad in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "2001:db8::24"] {
+            assert!(
+                address(&reach(None, Some(bad)), NetScope::PublicOnly).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 
-    /// The channel's `ssh` takes the adapter's key only, never asks anything, and trusts
-    /// the host key Boat answered and no other: pinned in that host's own file.
+    /// The channel's `ssh` ignores `~/.ssh/config` (`-F /dev/null`), takes the adapter's key
+    /// only, pins the host key on first connect (TOFU) under a collision-free `HostKeyAlias`,
+    /// refuses silent host-key swaps, and terminates options with `--` before `user@host`.
     #[test]
     fn a_channel_pins_the_host_key_boat_answered() {
         let dir = scratch("argv");
@@ -262,43 +296,130 @@ mod tests {
             "attach".into(),
             "it's".into(),
         ];
+        let (pin_name, alias) = ssh::host_key_alias("steery-boat", "bx_ab/1").unwrap();
         let argv = keys
-            .argv("bx_ab/1", &reach(Some("1.2.3.4:2200"), None), &command)
+            .argv(
+                "bx_ab/1",
+                &reach(Some("1.2.3.4:2200"), None),
+                NetScope::PublicOnly,
+                Some("1.2.3.4".parse().unwrap()),
+                &command,
+            )
             .unwrap();
-        let file = dir.join("known_hosts").join("bx_ab_1");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "[1.2.3.4]:2200 ssh-ed25519 AAAAkey\n"
-        );
+        let file = dir.join("known_hosts").join(&pin_name);
+        let expected_pin = format!("{alias} {TEST_KEY_1}\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_pin);
+        assert!(argv.windows(2).any(|w| w == ["-F", "/dev/null"]));
         assert!(
             argv.windows(2)
                 .any(|w| w == ["-o", "StrictHostKeyChecking=yes"])
         );
         assert!(
             argv.windows(2)
-                .any(|w| w[1] == format!("UserKnownHostsFile={}", file.display()))
+                .any(|w| w == ["-o", &format!("HostKeyAlias={alias}")])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", &format!("UserKnownHostsFile=\"{}\"", file.display())])
         );
         assert!(argv.windows(2).any(|w| w == ["-p", "2200"]));
         assert_eq!(
-            &argv[argv.len() - 2..],
+            &argv[argv.len() - 3..],
             [
+                "--",
                 "user@1.2.3.4",
                 r"/home/user/.local/bin/steery host attach 'it'\''s'"
             ]
         );
-        keys.argv("bx_ab/1", &reach(None, Some("9.9.9.9")), &command)
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "9.9.9.9 ssh-ed25519 AAAAkey\n"
+        // Same pinned key (even with trailing comment) on a resumed IP succeeds without mutating the pin file.
+        let resumed = Ssh {
+            host_key: format!("{TEST_KEY_1} root@sandbox"),
+            ..reach(None, Some("9.9.9.9"))
+        };
+        keys.argv(
+            "bx_ab/1",
+            &resumed,
+            NetScope::PublicOnly,
+            Some("9.9.9.9".parse().unwrap()),
+            &command,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_pin);
+        // Silent host-key swap is refused and leaves the pinned file untouched.
+        let swapped = Ssh {
+            host_key: TEST_KEY_2.into(),
+            ..reach(None, Some("9.9.9.9"))
+        };
+        assert!(
+            keys.argv("bx_ab/1", &swapped, NetScope::PublicOnly, None, &command)
+                .is_err()
         );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_pin);
+        ssh::remove_pin(&dir, "bx_ab/1");
+        assert!(!file.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_ssh_flag_known_hosts_and_ssrf_injection() {
+        let dir = scratch("inject");
+        let keys = Keys {
+            dir: dir.clone(),
+            private: dir.join("id_ed25519"),
+            public: String::new(),
+        };
+        let command = ["id".to_owned()];
+        for bad_user in ["", "-oProxyCommand=id", "user@evil", "a b", "root\nid"] {
+            let bad = Ssh {
+                ssh_user: bad_user.into(),
+                ..reach(Some("1.2.3.4:22"), None)
+            };
+            assert!(
+                keys.argv("bx_1", &bad, NetScope::PublicOnly, None, &command)
+                    .is_err(),
+                "{bad_user:?}"
+            );
+        }
+        for bad_endpoint in [
+            "-oProxyCommand=id:22",
+            "1.2.3.4:0",
+            "1.2.3.4:notaport",
+            "bad host:22",
+            "0.0.0.0:22",
+            "127.0.0.1:22",
+            "169.254.169.254:22",
+            "10.0.0.1:22",
+        ] {
+            let bad = reach(Some(bad_endpoint), None);
+            assert!(
+                keys.argv("bx_1", &bad, NetScope::PublicOnly, None, &command)
+                    .is_err(),
+                "{bad_endpoint:?}"
+            );
+        }
+        for bad_key in [
+            "ssh-ed25519 QUJD".into(),
+            format!("{TEST_KEY_1}\n@cert-authority * {TEST_KEY_2}"),
+            format!("@cert-authority * {TEST_KEY_1}"),
+            "ssh-ed25519 not!base64".into(),
+            "unknown-type AAAA".into(),
+        ] {
+            let bad = Ssh {
+                host_key: bad_key.clone(),
+                ..reach(Some("1.2.3.4:22"), None)
+            };
+            assert!(
+                keys.argv("bx_1", &bad, NetScope::PublicOnly, None, &command)
+                    .is_err(),
+                "{bad_key:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A put's bytes become the file whole, with its mode, or not at all.
     #[tokio::test]
     async fn a_write_lands_whole_or_leaves_nothing() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch("put");
         let path = dir.join("deep/in it/steery");
         let at = path.to_str().unwrap();
@@ -335,7 +456,6 @@ mod tests {
 
     #[tokio::test]
     async fn keys_are_made_once_and_kept_private() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch("keys");
         let made = Keys::at(&dir).unwrap();
         assert!(made.public.starts_with("ssh-ed25519 "), "{}", made.public);

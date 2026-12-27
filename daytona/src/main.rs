@@ -13,18 +13,19 @@ mod api;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use steery_adapter_netguard::ssh;
 use steery_sdk::wire::{self, hosts};
 use steery_sdk::{Error, Program, method, refusal};
 use tokio::time::Instant;
 
-use api::{BuildInfo, Create, Daytona, Deadline, Env, Fault};
+use api::{BuildInfo, Create, Daytona, Deadline, Env, Fault, parse_allowed_proxies};
 
 /// The label every host this adapter makes carries, and every list is filtered by.
 const MINE: (&str, &str) = ("steery", "host");
@@ -66,12 +67,14 @@ async fn main() -> io::Result<()> {
     steery_sdk::serve(|_notifier| Adapter::default()).await
 }
 
-/// The adapter: a Daytona client once `initialize` gave an API key, and none before; and
-/// whether this computer has the OpenSSH client its channels run.
+/// The adapter: a Daytona client once `initialize` gave an API key, and none before;
+/// whether this computer has the OpenSSH client its channels run; and its private config
+/// folder where pinned SSH host keys live.
 #[derive(Default)]
 struct Adapter {
     daytona: OnceLock<Option<Daytona>>,
     ssh: OnceLock<bool>,
+    folder: OnceLock<PathBuf>,
 }
 
 /// Why no channel can be had here: Daytona's runs `ssh` on the controlling computer, and
@@ -116,6 +119,9 @@ impl Program for Adapter {
             Some(lines) => env_of(lines).map_err(|why| Error::refused(refusal::REFUSED, why))?,
             None => Env::default(),
         };
+        let allowed_proxies =
+            parse_allowed_proxies(given("DAYTONA_ALLOWED_PROXY_DOMAINS").map(String::as_str))
+                .map_err(|why| Error::refused(refusal::REFUSED, why))?;
         let daytona = match given("DAYTONA_API_KEY") {
             Some(key) => Some(
                 Daytona::new(
@@ -124,12 +130,14 @@ impl Program for Adapter {
                     given("DAYTONA_TARGET").cloned(),
                     env,
                     disk,
+                    allowed_proxies,
                 )
                 .map_err(|why| Error::refused(refusal::REFUSED, format!("Daytona: {why}")))?,
             ),
             None => None,
         };
         let _ = self.daytona.set(daytona);
+        let _ = self.folder.set(params.config.join("adapters").join("daytona"));
         // Said up front (PROTOCOL.md §3.2), so no machine is added where its channel cannot
         // run; the channel and the list still refuse, as the guard where it is used.
         let unavailable = self.reach().err().map(|_| NO_SSH.to_owned());
@@ -171,6 +179,12 @@ impl Program for Adapter {
                     false,
                     false,
                     "Your Daytona API URL, for a self-hosted Daytona; absent: https://app.daytona.io/api",
+                ),
+                setting(
+                    "DAYTONA_ALLOWED_PROXY_DOMAINS",
+                    false,
+                    false,
+                    "Extra allowed toolbox proxy or SSH gateway hosts (host or host:port, comma-separated), for custom regions or self-hosted proxies",
                 ),
                 setting(
                     "DAYTONA_TARGET",
@@ -219,7 +233,12 @@ impl Program for Adapter {
             method::HOSTS_PUT => result(put(daytona()?, given(params)?).await?),
             method::HOSTS_CHANNEL => {
                 self.reach()?;
-                result(channel(daytona()?, given(params)?).await?)
+                let daytona = daytona()?;
+                let folder = self
+                    .folder
+                    .get()
+                    .ok_or_else(|| Error::invalid("the adapter was not initialized"))?;
+                result(channel(daytona, folder, given(params)?).await?)
             }
             _ => Err(Error::Unknown),
         }
@@ -351,19 +370,6 @@ fn millis(at: Option<&str>) -> u64 {
     })
     .and_then(|at| u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok())
     .unwrap_or(0)
-}
-
-/// One argument as a POSIX shell reads it back.
-fn quote(arg: &str) -> String {
-    let plain = !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_/.:=@%+,-".contains(&byte));
-    if plain {
-        arg.to_owned()
-    } else {
-        format!("'{}'", arg.replace('\'', r"'\''"))
-    }
 }
 
 async fn list(daytona: &Daytona, params: hosts::List) -> Result<hosts::Listed, Error> {
@@ -717,8 +723,12 @@ async fn put(daytona: &Daytona, params: hosts::Put) -> Result<wire::Empty, Error
 }
 
 /// An argv channel: `ssh -T` to Daytona's gateway with a 60-minute access token, running
-/// `command` in the host.
-async fn channel(daytona: &Daytona, params: hosts::Channel) -> Result<hosts::Reach, Error> {
+/// `command` in the host, pinning the gateway's host key on first connect (TOFU).
+async fn channel(
+    daytona: &Daytona,
+    folder: &Path,
+    params: hosts::Channel,
+) -> Result<hosts::Reach, Error> {
     let id = named(&params.host)?;
     if params.command.is_empty() {
         return Err(Error::invalid(
@@ -729,44 +739,145 @@ async fn channel(daytona: &Daytona, params: hosts::Channel) -> Result<hosts::Rea
         .ssh_access(id, SSH_MINUTES, Deadline::after(CHANGE_SECONDS))
         .await
         .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
-    let (host, port) = gateway(access.ssh_command.as_deref().unwrap_or(""));
-    let mut argv: Vec<String> = ["ssh", "-T", "-o", "StrictHostKeyChecking=accept-new"]
-        .map(String::from)
-        .into();
-    if let Some(port) = port {
-        argv.extend(["-p".to_owned(), port]);
-    }
-    argv.push(format!("{}@{host}", access.token));
-    argv.push(
-        params
-            .command
-            .iter()
-            .map(|arg| quote(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    let (host, port) = gateway(
+        access.ssh_command.as_deref().unwrap_or(""),
+        daytona.is_daytona_cloud(),
+    )
+    .map_err(|why| {
+        Error::refused(
+            refusal::REFUSED,
+            one_line(daytona.key(), &format!("Daytona: {why}")),
+        )
+    })?;
+    let verified_ip = daytona
+        .verify_ssh_gateway(&host, port.unwrap_or(22))
+        .await
+        .map_err(|why| {
+            Error::refused(
+                refusal::REFUSED,
+                one_line(daytona.key(), &format!("Daytona: {why}")),
+            )
+        })?;
+    let argv = ssh_argv(
+        folder,
+        &access.token,
+        &verified_ip.to_string(),
+        &host,
+        port,
+        &params.command,
+    )
+    .map_err(|why| {
+        Error::refused(
+            refusal::REFUSED,
+            one_line(daytona.key(), &format!("Daytona: {why}")),
+        )
+    })?;
     Ok(hosts::Reach::Argv {
         argv,
         env: BTreeMap::new(),
     })
 }
 
-/// The host and port of the command Daytona means (`ssh <token>@<host>`, with any
-/// `-p <port>`); the docs' host where it names none.
-fn gateway(command: &str) -> (String, Option<String>) {
+/// Builds a hardened `ssh` argv for Daytona: `-F /dev/null`, `PubkeyAuthentication=no`,
+/// port-invariant `HostKeyAlias=<gateway host>` TOFU pinning in `folder/known_hosts`,
+/// dialing `connect_host` (the DNS-verified IP) with an explicit `--` option terminator.
+fn ssh_argv(
+    folder: &Path,
+    token: &str,
+    connect_host: &str,
+    gateway_host: &str,
+    port: Option<u16>,
+    command: &[String],
+) -> Result<Vec<String>, String> {
+    let token = ssh::validate_user(token, "Daytona SSH access token")?;
+    let connect_host = ssh::validate_host(connect_host)?;
+    let gateway_host = ssh::validate_host(gateway_host)?;
+    let alias = gateway_host.trim_end_matches('.').to_ascii_lowercase();
+    ssh::private_dir(folder)?;
+    let known_hosts = folder.join("known_hosts");
+    let known_hosts_opt = ssh::path_option("UserKnownHostsFile", &known_hosts)?;
+    let mut argv: Vec<String> = vec![
+        "ssh".into(),
+        "-F".into(),
+        "/dev/null".into(),
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "PubkeyAuthentication=no".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "GlobalKnownHostsFile=/dev/null".into(),
+        "-o".into(),
+        format!("HostKeyAlias={alias}"),
+        "-o".into(),
+        known_hosts_opt,
+        "-o".into(),
+        "ConnectTimeout=20".into(),
+    ];
+    if let Some(port) = port {
+        argv.extend(["-p".to_owned(), port.to_string()]);
+    }
+    argv.push("--".to_owned());
+    argv.push(format!("{token}@{connect_host}"));
+    argv.push(
+        command
+            .iter()
+            .map(|arg| ssh::quote(arg))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    Ok(argv)
+}
+
+/// The validated host and optional port of the command Daytona means (`ssh <token>@<host>`,
+/// with any `-p <port>`). Defaults to `ssh.app.daytona.io` only when `default_cloud` is
+/// true so a self-hosted server's token is never sent to Daytona Cloud.
+fn gateway(command: &str, default_cloud: bool) -> Result<(String, Option<u16>), String> {
+    if command.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err("SSH command contains control characters".into());
+    }
     let words: Vec<&str> = command.split_whitespace().collect();
-    let host = words
-        .iter()
-        .find_map(|word| word.rsplit_once('@').map(|(_, host)| host))
-        .filter(|host| !host.is_empty())
-        .unwrap_or(SSH_HOST)
-        .to_owned();
-    let port = words
-        .iter()
-        .position(|word| *word == "-p")
-        .and_then(|at| words.get(at + 1))
-        .map(|port| (*port).to_owned());
-    (host, port)
+    if words.is_empty() {
+        return if default_cloud {
+            Ok((SSH_HOST.to_owned(), None))
+        } else {
+            Err(
+                "Daytona returned no sshCommand for a self-hosted API URL; refusing to send token to ssh.app.daytona.io"
+                    .into(),
+            )
+        };
+    }
+    let host = match words.iter().rev().find_map(|word| {
+        if word.starts_with('-') {
+            return None;
+        }
+        let (user, host) = word.rsplit_once('@')?;
+        if user.is_empty() || user.contains('=') {
+            return None;
+        }
+        Some(host)
+    }) {
+        Some(host) => ssh::validate_host(host)?.to_owned(),
+        None => return Err("SSH command contains no valid destination".into()),
+    };
+    let port = match words.iter().position(|word| *word == "-p") {
+        Some(at) => {
+            let raw = words
+                .get(at + 1)
+                .ok_or_else(|| "SSH command has -p without a port".to_owned())?;
+            let port: u16 = raw
+                .parse()
+                .map_err(|_| format!("invalid SSH port {raw:?}"))?;
+            if port == 0 {
+                return Err("SSH port must be non-zero".into());
+            }
+            Some(port)
+        }
+        None => None,
+    };
+    Ok((host, port))
 }
 
 #[cfg(test)]
@@ -775,23 +886,85 @@ mod tests {
 
     #[test]
     fn quotes_what_a_shell_would_split() {
-        assert_eq!(quote("/usr/bin/steery"), "/usr/bin/steery");
-        assert_eq!(quote("a b"), "'a b'");
-        assert_eq!(quote("it's"), r"'it'\''s'");
-        assert_eq!(quote(""), "''");
+        assert_eq!(ssh::quote("/usr/bin/steery"), "/usr/bin/steery");
+        assert_eq!(ssh::quote("a b"), "'a b'");
+        assert_eq!(ssh::quote("it's"), r"'it'\''s'");
+        assert_eq!(ssh::quote(""), "''");
     }
 
     #[test]
     fn reads_the_gateway_from_daytonas_command() {
         assert_eq!(
-            gateway("ssh tok@ssh.app.daytona.io"),
+            gateway("ssh tok@ssh.app.daytona.io", true).unwrap(),
             ("ssh.app.daytona.io".into(), None)
         );
         assert_eq!(
-            gateway("ssh -p 2222 tok@gw.example"),
-            ("gw.example".into(), Some("2222".into()))
+            gateway("ssh -p 2222 tok@gw.example", false).unwrap(),
+            ("gw.example".into(), Some(2222))
         );
-        assert_eq!(gateway(""), (SSH_HOST.into(), None));
+        assert_eq!(gateway("", true).unwrap(), (SSH_HOST.into(), None));
+        assert!(gateway("", false).is_err());
+        for bad in [
+            "ssh -p notaport tok@gw.example",
+            "ssh -p 0 tok@gw.example",
+            "ssh -p -oProxyCommand=id tok@gw.example",
+            "ssh tok@-oProxyCommand=id",
+            "ssh tok@gw.example\n-oProxyCommand=id",
+        ] {
+            assert!(gateway(bad, true).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_argv_validates_inputs_isolates_config_and_pins_by_alias() {
+        let dir =
+            std::env::temp_dir().join(format!("steery-daytona-argv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let argv = ssh_argv(
+            &dir,
+            "tok_123.abc-4",
+            "1.2.3.4",
+            "ssh.app.daytona.io",
+            Some(2222),
+            &["steery".into(), "host".into(), "attach".into()],
+        )
+        .unwrap();
+        assert!(argv.windows(2).any(|w| w == ["-F", "/dev/null"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "PubkeyAuthentication=no"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "HostKeyAlias=ssh.app.daytona.io"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "StrictHostKeyChecking=accept-new"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "-o" && w[1].starts_with("UserKnownHostsFile=\""))
+        );
+        assert_eq!(
+            &argv[argv.len() - 3..],
+            ["--", "tok_123.abc-4@1.2.3.4", "steery host attach"]
+        );
+        for bad_token in ["", "-oProxyCommand=id", "tok with space", "tok@evil", "tok\nid"] {
+            assert!(
+                ssh_argv(
+                    &dir,
+                    bad_token,
+                    "1.2.3.4",
+                    "ssh.app.daytona.io",
+                    None,
+                    &["id".into()],
+                )
+                .is_err(),
+                "{bad_token:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -813,8 +986,16 @@ mod tests {
     /// `status` with `body`.
     async fn listed(status: u16, body: &'static str) -> (String, String) {
         let url = api::tests::daytona_answering(Some(status), body).await;
-        let daytona =
-            Daytona::new("sk-secret".into(), Some(&url), None, Env::default(), 10).unwrap();
+        let daytona = Daytona::with_policy(
+            "sk-secret".into(),
+            Some(&url),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            steery_adapter_netguard::Policy::private(),
+        )
+        .unwrap();
         match list(&daytona, hosts::List { labels: None }).await {
             Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
             other => panic!("{other:?}"),
@@ -849,8 +1030,16 @@ mod tests {
         answers: Vec<(u16, &'static str)>,
     ) -> (Result<hosts::State, Error>, Vec<String>) {
         let (url, seen) = api::tests::daytona_scripted(answers).await;
-        let daytona =
-            Daytona::new("sk-secret".into(), Some(&url), None, Env::default(), 10).unwrap();
+        let daytona = Daytona::with_policy(
+            "sk-secret".into(),
+            Some(&url),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            steery_adapter_netguard::Policy::private(),
+        )
+        .unwrap();
         let target = hosts::Target { host: "h".into() };
         let answer = start(&daytona, target).await;
         let seen = seen.lock().unwrap().clone();
@@ -946,6 +1135,7 @@ mod tests {
         let without = Adapter {
             daytona: OnceLock::from(None),
             ssh: OnceLock::from(false),
+            ..Adapter::default()
         };
         let refused = |answer: Result<Value, Error>| match answer {
             Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
@@ -967,6 +1157,7 @@ mod tests {
         let with = Adapter {
             daytona: OnceLock::from(None),
             ssh: OnceLock::from(true),
+            ..Adapter::default()
         };
         let (_, line) = refused(with.call(method::HOSTS_CHANNEL, asked).await);
         assert!(line.contains("DAYTONA_API_KEY"), "{line}");
@@ -986,6 +1177,7 @@ mod tests {
             let adapter = Adapter {
                 daytona: OnceLock::new(),
                 ssh: OnceLock::from(ssh),
+                ..Adapter::default()
             };
             match adapter.initialize(&params).unwrap().machine {
                 Some(wire::Machine::Hosts(facts)) => facts.unavailable,
@@ -1113,5 +1305,47 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn channel_reaches_ipv4_only_localhost_gateway_with_toolbox_port_entry() {
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = gateway.local_addr().unwrap().port();
+        let body = format!(
+            r#"{{"token":"tok123","sshCommand":"ssh -p {port} tok123@localhost"}}"#
+        );
+        let api = api::tests::daytona_answering(Some(200), body)
+            .await
+            .replace("127.0.0.1", "localhost");
+        let daytona = Daytona::with_policy(
+            "sk".into(),
+            Some(&api),
+            None,
+            Env::default(),
+            10,
+            api::parse_allowed_proxies(Some("localhost:4000")).unwrap(),
+            steery_adapter_netguard::Policy::private(),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "steery-daytona-localhost-failover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let params: hosts::Channel = serde_json::from_value(serde_json::json!({
+            "host": "sb_1",
+            "command": ["true"]
+        }))
+        .unwrap();
+        let reach = channel(&daytona, &dir, params).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosts::Reach::Argv { argv, .. } = reach else {
+            panic!("expected argv");
+        };
+        assert!(argv.contains(&"HostKeyAlias=localhost".to_owned()), "{argv:?}");
+        assert!(argv.contains(&port.to_string()), "{argv:?}");
+        assert_eq!(argv[argv.len() - 3], "--");
+        assert_eq!(argv[argv.len() - 2], "tok123@127.0.0.1");
+        drop(gateway);
     }
 }

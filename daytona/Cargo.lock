@@ -939,9 +939,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "steery-adapter-netguard",
  "steery-sdk",
  "time",
  "tokio",
+]
+
+[[package]]
+name = "steery-adapter-netguard"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "sha2",
+ "tokio",
+ "url",
 ]
 
 [[package]]

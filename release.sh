@@ -32,9 +32,23 @@ fi
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 
-# Keep incremental builds active even under CI=true (agent shells) and share a warm target
-# directory per crate across worktrees so cross-target builds reuse compiled dependencies.
-export CARGO_INCREMENTAL=1
+# Keep incremental builds active for local dev; publish builds run clean without kache or
+# incremental caches from a clean tree whose commit is on origin/main.
+cargo_extra=()
+publish_target_root=""
+if [[ $publish -eq 1 ]]; then
+  [[ -z $(git status --porcelain) ]] || { echo "release.sh: working tree is dirty; commit or clean before --publish" >&2; exit 1; }
+  commit=$(git rev-parse HEAD)
+  git fetch --quiet origin
+  git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main" >&2; exit 1; }
+  publish_target_root=$(mktemp -d)
+  trap 'rm -rf "$publish_target_root"' EXIT
+  export CARGO_INCREMENTAL=0
+  export RUSTC_WRAPPER=""
+  cargo_extra=(--config 'build.rustc-wrapper=""')
+else
+  export CARGO_INCREMENTAL=1
+fi
 profile=${STEERY_RELEASE_PROFILE:-ship}
 if [[ -z "${STEERY_CARGO_CACHE_DIR:-}" ]]; then
   if [[ $(uname -s) == Darwin ]]; then
@@ -63,8 +77,12 @@ for zig_target in "${targets[@]}"; do
   for entry in "${crates[@]}"; do
     crate=${entry%%:*} on=${entry#*:}
     [[ $on == all || $on == "$os" ]] || continue
-    crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
-    (cd "$crate" && CARGO_TARGET_DIR="$crate_target" "${build[@]}" --profile "$profile" --locked --target "$zig_target")
+    if [[ $publish -eq 1 ]]; then
+      crate_target="$publish_target_root/$crate"
+    else
+      crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
+    fi
+    (cd "$crate" && CARGO_TARGET_DIR="$crate_target" "${build[@]}" ${cargo_extra[@]+"${cargo_extra[@]}"} --profile "$profile" --locked --target "$zig_target")
     cp "$crate_target/$target/$profile/steery-adapter-$crate" "dist/$target/"
   done
 done
@@ -78,11 +96,6 @@ done
 "${STEERY:-steery}" programs pack --release "$tag" --out dist/release "${folders[@]}"
 
 [[ $publish -eq 1 ]] || exit 0
-# Releases run side by side: tag the commit this build came from, never the default
-# branch's tip, which another release may have moved.
-commit=$(git rev-parse HEAD)
-git fetch --quiet origin
-[[ -n $(git branch -r --contains "$commit") ]] || { echo "release.sh: push $commit first" >&2; exit 1; }
 # The signature is a file beside the manifest, which the release uploads with it.
 python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/adapters \
   --manifest dist/release/steery-programs.json --commit "$commit" --seq "$(git rev-list --count "$commit")"
