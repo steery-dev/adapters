@@ -217,7 +217,7 @@ dependencies = [
  "serde_json",
  "steery-adapter-common",
  "steery-sdk 25.0.1",
- "steery-sdk 27.1.0",
+ "steery-sdk 28.3.0",
  "tokio",
 ]
 
@@ -235,8 +235,8 @@ dependencies = [
 
 [[package]]
 name = "steery-sdk"
-version = "27.1.0"
-source = "git+https://github.com/steery-dev/sdk?tag=v27.1.0#84550bd1f28cd881aac656388ea591f6191ecc42"
+version = "28.3.0"
+source = "git+https://github.com/steery-dev/sdk?tag=v28.3.0#59a41dd454567ad812c18f1fa6eec90cbf963cbe"
 dependencies = [
  "libc",
  "serde",

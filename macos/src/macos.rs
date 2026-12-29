@@ -19,7 +19,8 @@ use steery_adapter_common::user_name;
 use steery_sdk::start::Command;
 use steery_sdk::wire::{self, process};
 use steery_sdk::{Error, refusal};
-use steery_sdk_27::wire::process::Connected;
+use steery_sdk_28::wire::host::DesktopSession;
+use steery_sdk_28::wire::process::Connected;
 use tokio::time::Instant;
 
 /// `PROC_PIDFDVNODEPATHINFO` of `sys/proc_info.h`, which libc does not declare.
@@ -1056,6 +1057,54 @@ static ARGMAX: LazyLock<usize> = LazyLock::new(|| {
     }
 });
 
+/// Current macOS Security/Audit Session ID, graphical-access bit, newest `WindowServer` or
+/// current-user `loginwindow` start timestamp (Unix ms), and OS username.
+pub fn session() -> DesktopSession {
+    const CALLER: u32 = u32::MAX; // callerSecuritySession
+    const GRAPHIC_ACCESS: u32 = 0x0010; // sessionHasGraphicAccess
+    const SUCCESS: i32 = 0;
+
+    let mut id: u32 = 0;
+    let mut attributes: u32 = 0;
+    // SAFETY: reads scalar callerSecuritySession and writes two local `u32`s.
+    let status = unsafe { SessionGetInfo(CALLER, &mut id, &mut attributes) };
+    let (security_session, graphical) = if status == SUCCESS {
+        (Some(id), attributes & GRAPHIC_ACCESS != 0)
+    } else {
+        (None, false)
+    };
+    let desktop_started_ms = graphical.then(desktop_session_start_ms).flatten();
+    DesktopSession {
+        security_session,
+        graphical,
+        desktop_started_ms,
+        user: Some(user_name(*ME)),
+    }
+}
+
+fn desktop_session_start_ms() -> Option<u64> {
+    let mut newest: Option<u64> = None;
+    for pid in all_pids() {
+        let Some(entry) = info(pid) else {
+            continue;
+        };
+        if entry.zombie || entry.start == 0 {
+            continue;
+        }
+        let is_desktop =
+            entry.command == "WindowServer" || (entry.command == "loginwindow" && entry.uid == *ME);
+        if is_desktop {
+            newest = Some(newest.map_or(entry.start, |prev| prev.max(entry.start)));
+        }
+    }
+    newest
+}
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
+}
+
 /// Refused `not-found` unless the pid runs, no zombie, with a start time within
 /// `SAME_START_MS` of the given one.
 fn same(pid: u32, process_start: u64) -> Result<(), Error> {
@@ -1075,6 +1124,16 @@ fn same(pid: u32, process_start: u64) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reports_security_session_and_user() {
+        let info = session();
+        assert!(info.user.as_deref().is_some_and(|u| !u.is_empty()));
+        assert!(info.security_session.is_some());
+        if info.graphical {
+            assert!(info.desktop_started_ms.is_some_and(|ms| ms > 0));
+        }
+    }
 
     /// A service replaced while it runs, as a runtime replaces its own after an update, is
     /// loaded again once the plan's commands are run in order: `bootout` returns while the
