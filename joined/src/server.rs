@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use steery_adapter_netguard::{Guard, Policy};
+use steery_adapter_netguard::{BodyReadError, Guard, HTTP_BODY_MAX, Policy, read_bounded_body};
 use steery_sdk::{Error, refusal};
 use url::Url;
 
@@ -20,8 +20,6 @@ pub const CHANGE: Duration = Duration::from_secs(55);
 const CONNECT: Duration = Duration::from_secs(10);
 /// The longest line a refusal carries.
 const LINE: usize = 300;
-/// Maximum HTTP response body accepted from `/v1/join/hosts` (2 MiB).
-const HOSTS_BODY_MAX: usize = 2 * 1024 * 1024;
 
 /// A host that joined the fleet, as `GET /v1/join/hosts` answers it.
 #[derive(Debug, Deserialize)]
@@ -141,7 +139,14 @@ impl Server {
                 .await
                 .map_err(|e| sending(what, &e))?;
             let status = response.status();
-            let body = read_bounded_body(what, response, HOSTS_BODY_MAX).await?;
+            let body = read_bounded_body(response, HTTP_BODY_MAX)
+                .await
+                .map_err(|err| match err {
+                    BodyReadError::TooLarge { max_bytes } => Fail::Other(format!(
+                        "{what}: server response exceeded {max_bytes} byte limit"
+                    )),
+                    BodyReadError::Transport(e) => sending(what, &e),
+                })?;
             if !status.is_success() {
                 return Err(Fail::Http {
                     status: status.as_u16(),
@@ -188,31 +193,6 @@ impl Server {
             text
         }
     }
-}
-
-/// Read an HTTP response body up to `max_bytes`, refusing oversized replies before buffering.
-async fn read_bounded_body(
-    what: &str,
-    mut response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, Fail> {
-    if let Some(len) = response.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(Fail::Other(format!(
-            "{what}: server response exceeded {max_bytes} byte limit"
-        )));
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| sending(what, &e))? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(Fail::Other(format!(
-                "{what}: server response exceeded {max_bytes} byte limit"
-            )));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
 }
 
 /// `what` refused with HTTP `status`: the server's own message where it gave one.
@@ -335,7 +315,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req = [0u8; 1024];
             let _ = sock.read(&mut req).await;
-            let body = vec![b' '; HOSTS_BODY_MAX + 64];
+            let body = vec![b' '; HTTP_BODY_MAX + 64];
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()

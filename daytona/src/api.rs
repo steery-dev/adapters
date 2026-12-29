@@ -14,7 +14,10 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode, multipart};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use steery_adapter_netguard::{Guard, NetScope, Policy, normalized_host, parse_host_ip, ssh};
+use steery_adapter_netguard::{
+    BodyReadError, Guard, HTTP_BODY_MAX, MAX_LIST_PAGES, NetScope, Policy, normalized_host,
+    parse_host_ip, read_bounded_body, ssh,
+};
 use tokio::time::Instant;
 
 /// Optional member-configured extra host (or `host:port`) allowed for Daytona toolbox
@@ -435,7 +438,7 @@ impl Daytona {
         let limit = PAGE.to_string();
         let mut found = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        for _ in 0..MAX_LIST_PAGES {
             let mut query = vec![("labels", labels.clone()), ("limit", limit.clone())];
             if let Some(cursor) = cursor.take() {
                 query.push(("cursor", cursor));
@@ -454,6 +457,9 @@ impl Daytona {
                 None => return Ok(found),
             }
         }
+        Err(Fault::Failed(format!(
+            "list hosts exceeded {MAX_LIST_PAGES} page limit"
+        )))
     }
 
     pub async fn get(&self, id: &str, deadline: Deadline) -> Result<Host, Fault> {
@@ -701,7 +707,16 @@ async fn send(request: RequestBuilder) -> Result<Response, Fault> {
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = match read_bounded_body(response, HTTP_BODY_MAX).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(BodyReadError::TooLarge { max_bytes }) => {
+            return Err(Fault::Failed(format!(
+                "server response exceeded {max_bytes} byte limit (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        Err(BodyReadError::Transport(_)) => String::new(),
+    };
     let message = said(&body)
         .unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned());
     Err(fault(status, message))
@@ -740,7 +755,14 @@ fn said(body: &str) -> Option<String> {
 }
 
 async fn json<T: DeserializeOwned>(response: Response) -> Result<T, Fault> {
-    let body = response.bytes().await.map_err(transport)?;
+    let body = read_bounded_body(response, HTTP_BODY_MAX)
+        .await
+        .map_err(|err| match err {
+            BodyReadError::TooLarge { max_bytes } => {
+                Fault::Failed(format!("server response exceeded {max_bytes} byte limit"))
+            }
+            BodyReadError::Transport(e) => transport(e),
+        })?;
     serde_json::from_slice(&body)
         .map_err(|e| Fault::Failed(format!("an answer that does not read: {e}")))
 }
@@ -1036,5 +1058,77 @@ pub mod tests {
         assert!(matches!(fault_of(Some(404)).await, Fault::NotFound(_)));
         assert!(matches!(fault_of(Some(409)).await, Fault::Conflict(_)));
         assert!(matches!(fault_of(Some(500)).await, Fault::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn refuses_oversized_http_bodies_and_caps_list_pagination() {
+        // Oversized 2xx JSON response is rejected before buffering.
+        let oversized = " ".repeat(HTTP_BODY_MAX + 64);
+        let url_ok = daytona_answering(Some(200), oversized.clone()).await;
+        let daytona_ok = Daytona::with_policy(
+            "sk".into(),
+            Some(&url_ok),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
+        let err = daytona_ok
+            .get("sb_1", Deadline::after(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Fault::Failed(line) if line.contains("byte limit")),
+            "{err:?}"
+        );
+
+        // Oversized non-2xx error response is also rejected before buffering.
+        let url_err = daytona_answering(Some(500), oversized).await;
+        let daytona_err = Daytona::with_policy(
+            "sk".into(),
+            Some(&url_err),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
+        let err = daytona_err
+            .get("sb_1", Deadline::after(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Fault::Failed(line) if line.contains("byte limit")),
+            "{err:?}"
+        );
+
+        // Endless nextCursor loop stops at MAX_LIST_PAGES.
+        let (url_loop, seen) = daytona_scripted(vec![(
+            200,
+            r#"{"items":[{"id":"sb_1"}],"nextCursor":"next"}"#,
+        )])
+        .await;
+        let daytona_loop = Daytona::with_policy(
+            "sk".into(),
+            Some(&url_loop),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
+        let err = daytona_loop
+            .list(&BTreeMap::new(), Deadline::after(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Fault::Failed(line) if line.contains("page limit")),
+            "{err:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), MAX_LIST_PAGES);
     }
 }
