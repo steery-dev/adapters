@@ -26,12 +26,12 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use steery_adapter_netguard::WS_FRAME_MAX;
+
 use crate::server::{CHANGE, Fail, Server, chain, refused, valid_host_id};
 
 /// How long `stream/close` waits for the server to close the socket after asking it to.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
-/// Maximum WebSocket frame and message size (4 MiB, matching relay `FRAME_MAX`).
-const WS_FRAME_MAX: usize = 4 * 1024 * 1024;
 
 fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()

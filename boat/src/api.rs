@@ -13,7 +13,9 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steery_adapter_netguard::{Guard, NetScope, Policy};
+use steery_adapter_netguard::{
+    BodyReadError, Guard, HTTP_BODY_MAX, MAX_LIST_PAGES, NetScope, Policy, read_bounded_body,
+};
 use tokio::time::Instant;
 
 /// Boat's own API, where the person names none.
@@ -359,7 +361,7 @@ impl Boat {
         let limit = PAGE.to_string();
         let mut found = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        for _ in 0..MAX_LIST_PAGES {
             let mut query: Vec<(&str, String)> = labels
                 .iter()
                 .map(|(name, value)| ("label", format!("{name}={value}")))
@@ -394,6 +396,9 @@ impl Boat {
                 _ => return Ok(found),
             }
         }
+        Err(Fault::Failed(format!(
+            "list hosts exceeded {MAX_LIST_PAGES} page limit"
+        )))
     }
 
     pub async fn get(&self, id: &str, deadline: Deadline) -> Result<Host, Fault> {
@@ -598,7 +603,16 @@ async fn send(request: RequestBuilder) -> Result<Response, Fault> {
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = match read_bounded_body(response, HTTP_BODY_MAX).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(BodyReadError::TooLarge { max_bytes }) => {
+            return Err(Fault::Failed(format!(
+                "server response exceeded {max_bytes} byte limit (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        Err(BodyReadError::Transport(_)) => String::new(),
+    };
     let (code, message) = said(&body).unwrap_or_else(|| {
         (
             String::new(),
@@ -646,7 +660,14 @@ fn said(body: &str) -> Option<(String, String)> {
 }
 
 async fn json<T: DeserializeOwned>(response: Response) -> Result<T, Fault> {
-    let body = response.bytes().await.map_err(transport)?;
+    let body = read_bounded_body(response, HTTP_BODY_MAX)
+        .await
+        .map_err(|err| match err {
+            BodyReadError::TooLarge { max_bytes } => {
+                Fault::Failed(format!("server response exceeded {max_bytes} byte limit"))
+            }
+            BodyReadError::Transport(e) => transport(e),
+        })?;
     serde_json::from_slice(&body)
         .map_err(|e| Fault::Failed(format!("an answer that does not read: {e}")))
 }
@@ -849,5 +870,68 @@ pub mod tests {
         assert!(host.carries(&asked(&[("steery", "host"), ("steery-key", "k")])));
         assert!(!host.carries(&asked(&[("steery", "host"), ("steery-key", "other")])));
         assert!(!host.carries(&asked(&[("steery-machine", "m")])));
+    }
+
+    #[tokio::test]
+    async fn refuses_oversized_http_bodies_and_caps_list_pagination() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Oversized 2xx JSON response is rejected before buffering.
+        let oversized: &'static str = Box::leak(" ".repeat(HTTP_BODY_MAX + 64).into_boxed_str());
+        let url_ok = boat_answering(Some(200), oversized).await;
+        let err = boat_at(&url_ok)
+            .get("bx_1", Deadline::after(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Fault::Failed(line) if line.contains("byte limit")),
+            "{err:?}"
+        );
+
+        // Oversized non-2xx error response is also rejected before buffering.
+        let url_err = boat_answering(Some(500), oversized).await;
+        let err = boat_at(&url_err)
+            .get("bx_1", Deadline::after(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Fault::Failed(line) if line.contains("byte limit")),
+            "{err:?}"
+        );
+
+        // Endless hasMore/nextCursor loop stops at MAX_LIST_PAGES.
+        let pages = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&pages);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_loop = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let body = r#"{"sandboxes":[{"id":"bx_1"}],"pageInfo":{"hasMore":true,"nextCursor":"next"}}"#;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let err = boat_at(&url_loop)
+            .list(&BTreeMap::new(), None, Deadline::after(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Fault::Failed(line) if line.contains("page limit")),
+            "{err:?}"
+        );
+        assert_eq!(pages.load(Ordering::SeqCst), MAX_LIST_PAGES);
     }
 }

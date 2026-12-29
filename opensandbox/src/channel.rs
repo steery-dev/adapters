@@ -25,17 +25,29 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use steery_adapter_netguard::Guard;
+use steery_adapter_netguard::{Guard, WS_FRAME_MAX};
 
 use crate::provider::{CHANGE, Execd, Fail, Provider, chain};
 
 /// How long `stream/close` gives the command at each step before the next.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Maximum number of binary messages buffered before execd sends `connected`.
+const EARLY_FRAME_MAX: usize = 64;
+/// Maximum total bytes of binary messages buffered before execd sends `connected` (4 MiB).
+const EARLY_BYTES_MAX: usize = WS_FRAME_MAX;
+/// Maximum total WebSocket frames read before execd sends `connected`.
+const EARLY_HANDSHAKE_FRAMES_MAX: usize = 128;
+
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(WS_FRAME_MAX))
+        .max_frame_size(Some(WS_FRAME_MAX))
+}
 
 // execd's binary frames: the first byte says which stream the rest is.
 const BIN_STDIN: u8 = 0x00;
@@ -381,7 +393,7 @@ async fn join(
         .as_str()
         .into_client_request()
         .map_err(|e| Fail::Other(format!("{what}: {}", chain(&e))))?;
-    for (name, value) in &execd.headers {
+    for (name, value) in execd.headers() {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| Fail::Other(format!("{what}: the endpoint names a bad header")))?;
         let value = HeaderValue::from_str(value)
@@ -393,43 +405,76 @@ async fn join(
             .connect_ws(&url, "execd WebSocket URL")
             .await
             .map_err(|e| Fail::Offline(format!("{what}: {e}")))?;
-        let (mut socket, _) = tokio_tungstenite::client_async_tls(request, tcp)
-            .await
-            .map_err(|e| socket_fail(what, &e))?;
-        let mut early = Vec::new();
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else {
-                        continue;
-                    };
+        let (mut socket, _) =
+            tokio_tungstenite::client_async_tls_with_config(request, tcp, Some(ws_config()), None)
+                .await
+                .map_err(|e| socket_fail(what, &e))?;
+        let early = read_connected(&mut socket, what).await?;
+        Ok((socket, early))
+    })
+    .await;
+    joined.unwrap_or_else(|_| Err(Fail::Offline(format!("{what}: execd said nothing in time"))))
+}
+
+/// Reads frames until execd sends `connected`, bounding early buffered binary output and total
+/// pre-connected frames so a compromised execd cannot OOM or spin the adapter.
+async fn read_connected<S>(
+    socket: &mut WebSocketStream<S>,
+    what: &str,
+) -> Result<Vec<Message>, Fail>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut early = Vec::new();
+    let mut early_bytes = 0usize;
+    let mut seen_frames = 0usize;
+    loop {
+        let message = match socket.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(e)) => return Err(socket_fail(what, &e)),
+            None => {
+                return Err(Fail::Other(format!(
+                    "{what}: execd closed the channel before it was joined"
+                )));
+            }
+        };
+        match message {
+            Message::Text(text) => {
+                if let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) {
                     match frame.kind.as_str() {
-                        "connected" => return Ok((socket, early)),
+                        "connected" => return Ok(early),
                         "error" => return Err(Fail::Other(format!("{what}: {}", frame.said()))),
                         _ => {}
                     }
                 }
-                Some(Ok(Message::Close(frame))) => {
-                    let why = frame
-                        .map(|frame| format!(" ({} {})", u16::from(frame.code), frame.reason))
-                        .unwrap_or_default();
-                    return Err(Fail::Other(format!(
-                        "{what}: execd closed the channel before it was joined{why}"
-                    )));
-                }
-                Some(Ok(message @ Message::Binary(_))) => early.push(message),
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(socket_fail(what, &e)),
-                None => {
-                    return Err(Fail::Other(format!(
-                        "{what}: execd closed the channel before it was joined"
-                    )));
-                }
             }
+            Message::Close(frame) => {
+                let why = frame
+                    .map(|frame| format!(" ({} {})", u16::from(frame.code), frame.reason))
+                    .unwrap_or_default();
+                return Err(Fail::Other(format!(
+                    "{what}: execd closed the channel before it was joined{why}"
+                )));
+            }
+            Message::Binary(bytes) => {
+                let next_bytes = early_bytes.saturating_add(bytes.len());
+                if early.len() >= EARLY_FRAME_MAX || next_bytes > EARLY_BYTES_MAX {
+                    return Err(Fail::Other(format!(
+                        "{what}: execd buffered too much data before connected"
+                    )));
+                }
+                early_bytes = next_bytes;
+                early.push(Message::Binary(bytes));
+            }
+            _ => {}
         }
-    })
-    .await;
-    joined.unwrap_or_else(|_| Err(Fail::Offline(format!("{what}: execd said nothing in time"))))
+        seen_frames += 1;
+        if seen_frames > EARLY_HANDSHAKE_FRAMES_MAX {
+            return Err(Fail::Other(format!(
+                "{what}: execd sent too many frames before connected"
+            )));
+        }
+    }
 }
 
 fn socket_fail(what: &str, error: &tungstenite::Error) -> Fail {
@@ -468,7 +513,7 @@ fn quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::quote;
+    use super::*;
 
     #[test]
     fn arguments_read_back_as_given() {
@@ -478,5 +523,105 @@ mod tests {
         assert_eq!(quote("a b"), "'a b'");
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote("$HOME"), "'$HOME'");
+    }
+
+    async fn connect_mock_execd(
+        messages: Vec<Message>,
+    ) -> (WebSocketStream<TcpStream>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for msg in messages {
+                if ws.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let url = format!("ws://{addr}/pty/s1/ws?pty=0");
+        let (client, _) =
+            tokio_tungstenite::client_async_with_config(url, tcp, Some(ws_config()))
+                .await
+                .unwrap();
+        (client, server_task)
+    }
+
+    #[tokio::test]
+    async fn ws_config_rejects_oversized_frame() {
+        let cfg = ws_config();
+        assert_eq!(cfg.max_message_size, Some(WS_FRAME_MAX));
+        assert_eq!(cfg.max_frame_size, Some(WS_FRAME_MAX));
+
+        let (mut client, server) =
+            connect_mock_execd(vec![Message::Binary(vec![0xABu8; WS_FRAME_MAX + 1].into())]).await;
+        let err = read_connected(&mut client, "join pty session")
+            .await
+            .unwrap_err();
+        assert!(
+            err.said().contains("too long") || err.said().contains("Space") || err.said().contains("capacity") || err.said().contains("limit") || err.said().contains("maximum"),
+            "oversized WS frame must fail with capacity error, got: {}",
+            err.said()
+        );
+        drop(client);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn read_connected_bounds_early_binary_bytes_and_frame_counts() {
+        // Valid early output followed by connected succeeds.
+        let (mut client, server) = connect_mock_execd(vec![
+            Message::Binary(vec![BIN_STDOUT, b'o', b'k'].into()),
+            Message::text(r#"{"type":"connected"}"#),
+        ])
+        .await;
+        let early = read_connected(&mut client, "join pty session")
+            .await
+            .unwrap();
+        assert_eq!(early.len(), 1);
+        drop(client);
+        let _ = server.await;
+
+        // Early binary bytes exceeding EARLY_BYTES_MAX are rejected even when each frame <= 4 MiB.
+        let half_plus = (EARLY_BYTES_MAX / 2) + 1;
+        let (mut client, server) = connect_mock_execd(vec![
+            Message::Binary(vec![BIN_STDOUT; half_plus].into()),
+            Message::Binary(vec![BIN_STDOUT; half_plus].into()),
+            Message::text(r#"{"type":"connected"}"#),
+        ])
+        .await;
+        let err = read_connected(&mut client, "join pty session")
+            .await
+            .unwrap_err();
+        assert!(err.said().contains("too much data"), "{}", err.said());
+        drop(client);
+        let _ = server.await;
+
+        // Early binary frame count exceeding EARLY_FRAME_MAX is rejected.
+        let mut many_bin: Vec<Message> = (0..=EARLY_FRAME_MAX)
+            .map(|_| Message::Binary(vec![BIN_STDOUT, b'a'].into()))
+            .collect();
+        many_bin.push(Message::text(r#"{"type":"connected"}"#));
+        let (mut client, server) = connect_mock_execd(many_bin).await;
+        let err = read_connected(&mut client, "join pty session")
+            .await
+            .unwrap_err();
+        assert!(err.said().contains("too much data"), "{}", err.said());
+        drop(client);
+        let _ = server.await;
+
+        // Excessive non-connected text frames are rejected.
+        let mut many_text: Vec<Message> = (0..=EARLY_HANDSHAKE_FRAMES_MAX + 1)
+            .map(|_| Message::text(r#"{"type":"noop"}"#))
+            .collect();
+        many_text.push(Message::text(r#"{"type":"connected"}"#));
+        let (mut client, server) = connect_mock_execd(many_text).await;
+        let err = read_connected(&mut client, "join pty session")
+            .await
+            .unwrap_err();
+        assert!(err.said().contains("too many frames"), "{}", err.said());
+        drop(client);
+        let _ = server.await;
     }
 }

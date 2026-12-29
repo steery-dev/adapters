@@ -27,6 +27,45 @@ pub const ALLOW_PRIVATE_ENV: &str = "STEERY_ALLOW_PRIVATE_NET";
 /// Host-environment opt-in allowing `HTTP_PROXY`/`HTTPS_PROXY` instead of `.no_proxy()`.
 pub const ALLOW_PROXY_ENV: &str = "STEERY_ALLOW_HTTP_PROXY";
 
+/// Maximum HTTP response body buffered by remote-host adapters (2 MiB).
+pub const HTTP_BODY_MAX: usize = 2 * 1024 * 1024;
+
+/// Maximum WebSocket message and frame size accepted by remote-host adapters (4 MiB).
+pub const WS_FRAME_MAX: usize = 4 * 1024 * 1024;
+
+/// Maximum number of pagination pages fetched by a single `list` call.
+pub const MAX_LIST_PAGES: usize = 100;
+
+/// Failure while reading a bounded HTTP response body.
+#[derive(Debug)]
+pub enum BodyReadError {
+    /// Declared `Content-Length` or streamed bytes exceeded `max_bytes`.
+    TooLarge { max_bytes: usize },
+    /// Transport failure while streaming the response body.
+    Transport(reqwest::Error),
+}
+
+/// Reads an HTTP response body up to `max_bytes`, failing before buffering oversized replies
+/// whether announced by `Content-Length` or streamed via chunked transfer encoding.
+pub async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(BodyReadError::TooLarge { max_bytes });
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(BodyReadError::Transport)? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BodyReadError::TooLarge { max_bytes });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Hostnames that always target cloud metadata services and are blocked under every policy.
 const METADATA_HOSTS: &[&str] = &[
     "metadata.google.internal",
@@ -861,5 +900,57 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_enforces_limit_for_content_length_and_chunked() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        async fn serve_raw(raw_response: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    let _ = sock.write_all(&raw_response).await;
+                }
+            });
+            url
+        }
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Exact limit succeeds.
+        let exact_url = serve_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        )
+        .await;
+        let resp = client.get(&exact_url).send().await.unwrap();
+        assert_eq!(read_bounded_body(resp, 4).await.unwrap(), b"abcd");
+
+        // Declared Content-Length above limit is rejected before buffering.
+        let cl_url = serve_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde".to_vec(),
+        )
+        .await;
+        let resp = client.get(&cl_url).send().await.unwrap();
+        assert!(matches!(
+            read_bounded_body(resp, 4).await,
+            Err(BodyReadError::TooLarge { max_bytes: 4 })
+        ));
+
+        // Chunked response without Content-Length exceeding limit is rejected while streaming.
+        let chunked_url = serve_raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let resp = client.get(&chunked_url).send().await.unwrap();
+        assert!(matches!(
+            read_bounded_body(resp, 4).await,
+            Err(BodyReadError::TooLarge { max_bytes: 4 })
+        ));
     }
 }

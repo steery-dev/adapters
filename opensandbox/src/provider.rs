@@ -6,14 +6,17 @@
 //! header and its spec's file name are OpenSandbox's words, sent as they are. Every item
 //! here is named by Steery's: [`Found`] is a host as the API answers it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Method, RequestBuilder, multipart};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use steery_adapter_netguard::{Guard, Policy};
+use steery_adapter_netguard::{
+    BodyReadError, Guard, HTTP_BODY_MAX, MAX_LIST_PAGES, Policy, read_bounded_body,
+};
 use steery_sdk::{Error, refusal};
 use url::Url;
 
@@ -30,6 +33,12 @@ pub const CHANGE: Duration = Duration::from_secs(55);
 const CONNECT: Duration = Duration::from_secs(10);
 /// The longest line a refusal carries.
 const LINE: usize = 300;
+/// Maximum number of headers accepted on an execd endpoint descriptor.
+const MAX_EXECD_HEADERS: usize = 32;
+/// Maximum byte length of one execd endpoint header name.
+const MAX_EXECD_HEADER_NAME: usize = 128;
+/// Maximum byte length of one execd endpoint header value.
+const MAX_EXECD_HEADER_VALUE: usize = 8 * 1024;
 
 /// Why a call to OpenSandbox did not succeed.
 #[derive(Debug)]
@@ -125,14 +134,55 @@ struct Pagination {
     has_next_page: bool,
 }
 
-/// Where execd answers for one host, and the headers its endpoint names.
+/// Where execd answers for one host, and the validated headers its endpoint names.
 #[derive(Debug, Clone)]
 pub struct Execd {
     base: Url,
-    pub headers: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
 }
 
 impl Execd {
+    /// Constructs a validated execd endpoint, rejecting any header outside the explicit safe
+    /// allowlist, malformed names/values, duplicates, or oversized header sets.
+    pub fn new(
+        base: Url,
+        raw_headers: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, String> {
+        let mut headers = Vec::new();
+        let mut seen = HashSet::new();
+        for (name, value) in raw_headers {
+            if headers.len() >= MAX_EXECD_HEADERS {
+                return Err(format!(
+                    "execd endpoint returned more than {MAX_EXECD_HEADERS} headers"
+                ));
+            }
+            if name.is_empty()
+                || name.len() > MAX_EXECD_HEADER_NAME
+                || HeaderName::from_bytes(name.as_bytes()).is_err()
+            {
+                return Err(format!("execd endpoint header {name:?} is invalid"));
+            }
+            let lower = name.to_ascii_lowercase();
+            if !is_allowed_execd_header(&lower) {
+                return Err(format!("execd endpoint header {name:?} is not allowed"));
+            }
+            if !seen.insert(lower) {
+                return Err(format!("execd endpoint has duplicate header {name:?}"));
+            }
+            if value.len() > MAX_EXECD_HEADER_VALUE || HeaderValue::from_str(&value).is_err() {
+                return Err(format!("execd endpoint header {name:?} has an invalid value"));
+            }
+            headers.push((name, value));
+        }
+        headers.sort();
+        Ok(Self { base, headers })
+    }
+
+    /// Validated headers forwarded on execd HTTP and WebSocket requests.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
     /// `segments` under execd's root.
     pub fn url(&self, segments: &[&str]) -> Url {
         let mut url = self.base.clone();
@@ -141,6 +191,21 @@ impl Execd {
         }
         url
     }
+}
+
+/// Only OpenSandbox-namespaced (`opensandbox-*`) and custom `x-*` headers (excluding
+/// forwarding/routing spoofing headers) may be attached from an execd endpoint response.
+/// All standard HTTP, hop-by-hop, WebSocket handshake, Host, Cookie, Authorization, and
+/// proxy headers are rejected by default.
+fn is_allowed_execd_header(lower: &str) -> bool {
+    if lower.starts_with("opensandbox-") {
+        return true;
+    }
+    if lower.starts_with("x-") {
+        return !lower.starts_with("x-forwarded-")
+            && !matches!(lower, "x-real-ip" | "x-original-url" | "x-rewrite-url");
+    }
+    false
 }
 
 /// The settings given in `initialize`, and the client that speaks to the server.
@@ -264,12 +329,16 @@ impl Provider {
     async fn send(&self, request: RequestBuilder, what: &str) -> Result<Vec<u8>, Fail> {
         let response = request.send().await.map_err(|e| Fail::sending(what, &e))?;
         let status = response.status();
-        let body = response
-            .bytes()
+        let body = read_bounded_body(response, HTTP_BODY_MAX)
             .await
-            .map_err(|e| Fail::sending(what, &e))?;
+            .map_err(|err| match err {
+                BodyReadError::TooLarge { max_bytes } => Fail::Other(format!(
+                    "{what}: server response exceeded {max_bytes} byte limit"
+                )),
+                BodyReadError::Transport(e) => Fail::sending(what, &e),
+            })?;
         if status.is_success() {
-            Ok(body.to_vec())
+            Ok(body)
         } else {
             Err(Fail::Http {
                 status: status.as_u16(),
@@ -310,7 +379,7 @@ impl Provider {
             .extend_pairs(metadata)
             .finish();
         let mut found = Vec::new();
-        for page in 1.. {
+        for page in 1..=MAX_LIST_PAGES {
             let request = self.lifecycle(Method::GET, &["sandboxes"]).query(&[
                 ("metadata", filter.as_str()),
                 ("page", &page.to_string()),
@@ -320,10 +389,12 @@ impl Provider {
             let last = !answer.pagination.has_next_page || answer.items.is_empty();
             found.extend(answer.items);
             if last {
-                break;
+                return Ok(found);
             }
         }
-        Ok(found)
+        Err(Fail::Other(format!(
+            "{what}: exceeded {MAX_LIST_PAGES} page limit"
+        )))
     }
 
     pub async fn create(&self, body: &Value) -> Result<Found, Fail> {
@@ -389,24 +460,14 @@ impl Provider {
             .validate_derived_url(&raw, "execd endpoint")
             .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
         base.set_fragment(None);
-        let mut headers: Vec<(String, String)> =
-            endpoint.headers.unwrap_or_default().into_iter().collect();
-        if headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
-        {
-            return Err(Fail::Other(format!(
-                "{what}: execd endpoint must not override Host header"
-            )));
-        }
-        headers.sort();
-        Ok(Execd { base, headers })
+        Execd::new(base, endpoint.headers.unwrap_or_default())
+            .map_err(|why| Fail::Other(format!("{what}: {why}")))
     }
 
     /// An execd request, the endpoint's headers added.
     fn execd_request(&self, execd: &Execd, verb: Method, segments: &[&str]) -> RequestBuilder {
         execd
-            .headers
+            .headers()
             .iter()
             .fold(
                 self.http.request(verb, execd.url(segments)),
@@ -626,15 +687,142 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execd_rejects_host_header_override() {
-        let url = answering(
+    async fn execd_enforces_header_allowlist_and_bounds() {
+        // Legitimate OpenSandbox routing/access headers are accepted.
+        let ok_url = answering(
             Some(200),
-            r#"{"endpoint":"127.0.0.1:44772","headers":{"Host":"evil.example"}}"#,
+            r#"{"endpoint":"127.0.0.1:44772","headers":{"OpenSandbox-Ingress-To":"sb1-44772","X-EXECD-ACCESS-TOKEN":"tok123","OPENSANDBOX-EGRESS-AUTH":"egress1","OpenSandbox-Secure-Access":"sec1"}}"#,
         )
         .await;
+        let api = provider(&ok_url, None).unwrap();
+        let execd = api.execd("sb1").await.unwrap();
+        assert_eq!(execd.headers().len(), 4);
+
+        // Dangerous HTTP, WebSocket handshake, auth, cookie, proxy, and spoofing headers fail closed.
+        for bad_header in [
+            "Host",
+            "Upgrade",
+            "Connection",
+            "Authorization",
+            "Proxy-Authorization",
+            "Proxy-Connection",
+            "Cookie",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+            "Sec-WebSocket-Protocol",
+            "Sec-WebSocket-Extensions",
+            "Transfer-Encoding",
+            "Content-Length",
+            "Content-Type",
+            "Keep-Alive",
+            "TE",
+            "Origin",
+            "OPEN-SANDBOX-API-KEY",
+            "X-Forwarded-Host",
+            "X-Forwarded-For",
+            "X-Real-IP",
+        ] {
+            let body: &'static str = Box::leak(
+                format!(
+                    r#"{{"endpoint":"127.0.0.1:44772","headers":{{"{bad_header}":"evil"}}}}"#
+                )
+                .into_boxed_str(),
+            );
+            let url = answering(Some(200), body).await;
+            let api = provider(&url, None).unwrap();
+            let err = api.execd("sb1").await.unwrap_err();
+            assert!(
+                err.said().contains("not allowed"),
+                "must reject header {bad_header}, got: {}",
+                err.said()
+            );
+        }
+
+        // Duplicate case-insensitive header names, CRLF values, and oversized header sets fail.
+        let base = Url::parse("http://127.0.0.1:44772").unwrap();
+        assert!(
+            Execd::new(
+                base.clone(),
+                vec![
+                    ("X-Execd-Token".into(), "a".into()),
+                    ("x-execd-token".into(), "b".into()),
+                ]
+            )
+            .unwrap_err()
+            .contains("duplicate")
+        );
+        assert!(
+            Execd::new(
+                base.clone(),
+                vec![("X-Execd-Token".into(), "bad\r\nvalue".into())]
+            )
+            .unwrap_err()
+            .contains("invalid value")
+        );
+        let too_many: Vec<(String, String)> = (0..=MAX_EXECD_HEADERS)
+            .map(|i| (format!("X-H-{i}"), "v".into()))
+            .collect();
+        assert!(
+            Execd::new(base, too_many)
+                .unwrap_err()
+                .contains("more than")
+        );
+    }
+
+    #[tokio::test]
+    async fn send_refuses_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let body = vec![b' '; HTTP_BODY_MAX + 64];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
         let api = provider(&url, None).unwrap();
-        let err = api.execd("sb1").await.unwrap_err();
-        assert!(err.said().contains("Host header"), "{}", err.said());
+        let err = api.listed(&BTreeMap::new()).await.unwrap_err();
+        assert!(err.said().contains("byte limit"), "{}", err.said());
+    }
+
+    #[tokio::test]
+    async fn listed_caps_pagination_depth() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pages = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&pages);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let body = r#"{"items":[{"id":"sb1","status":{"state":"Running"},"createdAt":"2026-01-01T00:00:00Z"}],"pagination":{"hasNextPage":true}}"#;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let api = provider(&url, None).unwrap();
+        let err = api.listed(&BTreeMap::new()).await.unwrap_err();
+        assert!(err.said().contains("page limit"), "{}", err.said());
+        assert_eq!(pages.load(Ordering::SeqCst), MAX_LIST_PAGES);
     }
 
     #[test]
