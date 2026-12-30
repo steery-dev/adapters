@@ -497,7 +497,23 @@ impl Daytona {
         let path = host_path(id, &format!("ports/{port}/preview-url"));
         let preview: Preview =
             json(send(self.control(Method::GET, &path, deadline)?).await?).await?;
-        Ok(preview.url)
+        self.validate_preview_url(&preview.url)
+    }
+
+    /// Validates a Daytona preview URL under the derived-URL rule (blocking IMDS,
+    /// private/loopback pivots, non-HTTP schemes, cleartext downgrades, embedded
+    /// credentials, and query/fragment pollution).
+    fn validate_preview_url(&self, raw: &str) -> Result<String, Fault> {
+        let url = self
+            .guard
+            .validate_derived_url(raw.trim(), "Daytona preview URL")
+            .map_err(Fault::Failed)?;
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(Fault::Failed(
+                "Daytona preview URL must not contain query or fragment".into(),
+            ));
+        }
+        Ok(url.as_str().trim_end_matches('/').to_owned())
     }
 
     pub async fn ssh_access(
@@ -1130,5 +1146,100 @@ pub mod tests {
             "{err:?}"
         );
         assert_eq!(seen.lock().unwrap().len(), MAX_LIST_PAGES);
+    }
+
+    #[tokio::test]
+    async fn preview_validates_derived_urls() {
+        let cloud = Daytona::with_policy(
+            "sk".into(),
+            Some("https://app.daytona.io/api"),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
+        assert_eq!(
+            cloud
+                .validate_preview_url("https://8080-sb1.proxy.daytona.works")
+                .unwrap(),
+            "https://8080-sb1.proxy.daytona.works"
+        );
+        assert_eq!(
+            cloud
+                .validate_preview_url("https://8080-sb1.proxy.daytona.works/app/")
+                .unwrap(),
+            "https://8080-sb1.proxy.daytona.works/app"
+        );
+        for bad in [
+            "http://8080-sb1.proxy.daytona.works",
+            "https://127.0.0.1:8080",
+            "https://localhost:8080",
+            "https://10.0.0.1:8080",
+            "https://192.168.1.5:8080",
+            "https://169.254.169.254/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:pass@8080-sb1.proxy.daytona.works",
+            "https://8080-sb1.proxy.daytona.works/?x=1",
+            "https://8080-sb1.proxy.daytona.works/#frag",
+        ] {
+            assert!(
+                cloud.validate_preview_url(bad).is_err(),
+                "must reject preview URL {bad}"
+            );
+        }
+
+        // End-to-end through Daytona::preview against a mock API server.
+        let ok_api = daytona_answering(
+            Some(200),
+            r#"{"url":"https://8080-sb1.proxy.daytona.works"}"#,
+        )
+        .await;
+        let daytona_ok = Daytona::with_policy(
+            "sk".into(),
+            Some(&ok_api),
+            None,
+            Env::default(),
+            10,
+            Vec::new(),
+            Policy::private(),
+        )
+        .unwrap();
+        assert_eq!(
+            daytona_ok
+                .preview("sb1", 8080, Deadline::after(5))
+                .await
+                .unwrap(),
+            "https://8080-sb1.proxy.daytona.works"
+        );
+
+        for bad_json in [
+            r#"{"url":"http://169.254.169.254/latest"}"#,
+            r#"{"url":"http://public.example:8080"}"#,
+            r#"{"url":"file:///etc/passwd"}"#,
+            r#"{"url":"https://8080-sb1.proxy.daytona.works?x=1"}"#,
+        ] {
+            let bad_api = daytona_answering(Some(200), bad_json).await;
+            let daytona_bad = Daytona::with_policy(
+                "sk".into(),
+                Some(&bad_api),
+                None,
+                Env::default(),
+                10,
+                Vec::new(),
+                Policy::private(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    daytona_bad.preview("sb1", 8080, Deadline::after(5)).await,
+                    Err(Fault::Failed(_))
+                ),
+                "preview must reject {bad_json}"
+            );
+        }
     }
 }

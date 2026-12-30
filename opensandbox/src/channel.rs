@@ -4,7 +4,7 @@
 //! adapter's log; `stream/closed` carries the exit code.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use steery_adapter_netguard::{Guard, WS_FRAME_MAX};
 
-use crate::provider::{CHANGE, Execd, Fail, Provider, chain};
+use crate::provider::{CHANGE, Execd, Fail, Provider, SessionId, chain};
 
 /// How long `stream/close` gives the command at each step before the next.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -83,7 +83,10 @@ impl ServerFrame {
 
 /// One open channel.
 struct Open {
+    /// Adapter-local monotonic stream id returned to the runtime and keyed in `Channels.open`.
     stream: String,
+    /// Validated execd-remote PTY session id, used only for execd API calls (`delete_pty`).
+    session: SessionId,
     provider: Arc<Provider>,
     execd: Execd,
     sink: tokio::sync::Mutex<SplitSink<Socket, Message>>,
@@ -116,18 +119,55 @@ impl Open {
     }
 }
 
-/// Every open channel, by its stream id (execd's session id).
+/// Sink for adapter-to-runtime JSON-RPC notifications (zero-cost wrapper in production).
+enum Emit {
+    Runtime(Notifier),
+    #[cfg(test)]
+    Capture(tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>),
+}
+
+impl Emit {
+    fn notify(&self, method: &str, params: serde_json::Value) {
+        match self {
+            Self::Runtime(notifier) => notifier.notify(method, params),
+            #[cfg(test)]
+            Self::Capture(tx) => {
+                let _ = tx.send((method.to_owned(), params));
+            }
+        }
+    }
+}
+
+/// Every open channel, keyed by its adapter-local monotonic stream id.
 pub struct Channels {
-    notifier: Notifier,
+    notifier: Emit,
     open: Mutex<HashMap<String, Arc<Open>>>,
+    next: AtomicU64,
 }
 
 impl Channels {
     pub fn new(notifier: Notifier) -> Self {
         Self {
-            notifier,
+            notifier: Emit::Runtime(notifier),
             open: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    fn for_test() -> (
+        Arc<Self>,
+        tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                notifier: Emit::Capture(tx),
+                open: Mutex::new(HashMap::new()),
+                next: AtomicU64::new(1),
+            }),
+            rx,
+        )
     }
 
     fn opened(&self, stream: &str) -> Result<Arc<Open>, Error> {
@@ -179,9 +219,15 @@ impl Channels {
                 return Err(provider.refuse(fail, refusal::REFUSED));
             }
         };
+        let stream = format!(
+            "{}#{}",
+            asked.host,
+            self.next.fetch_add(1, Ordering::Relaxed)
+        );
         let (sink, source) = socket.split();
         let open = Arc::new(Open {
-            stream: session.clone(),
+            stream: stream.clone(),
+            session,
             provider,
             execd,
             sink: tokio::sync::Mutex::new(sink),
@@ -190,16 +236,18 @@ impl Channels {
             ended: watch::channel(false).0,
             reader: Mutex::new(None),
         });
-        self.open
+        let replaced = self
+            .open
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session.clone(), open.clone());
+            .insert(stream.clone(), open.clone());
+        debug_assert!(replaced.is_none(), "monotonic stream id collided: {stream}");
         // The runtime runs on one thread, and the SDK writes this call's answer before this
         // task yields again: the reader, spawned here, sends nothing before the runtime
         // has the stream's id.
         let reader = tokio::spawn(self.clone().read(open.clone(), source, early));
         *open.reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader.abort_handle());
-        Ok(Reach::Stream { stream: session })
+        Ok(Reach::Stream { stream })
     }
 
     /// Read the socket until it closes: output to the runtime, errors to the log.
@@ -327,7 +375,7 @@ impl Channels {
                 open.grace(CLOSE_GRACE).await;
             }
         }
-        if let Err(fail) = open.provider.delete_pty(&open.execd, &open.stream).await
+        if let Err(fail) = open.provider.delete_pty(&open.execd, &open.session).await
             && !fail.is_not_found()
         {
             let line = open.provider.line(fail.said());
@@ -380,11 +428,11 @@ impl Channels {
 /// first are kept for the reader.
 async fn join(
     execd: &Execd,
-    session: &str,
+    session: &SessionId,
     guard: &Guard,
 ) -> Result<(Socket, Vec<Message>), Fail> {
     let what = "join pty session";
-    let mut url = execd.url(&["pty", session, "ws"]);
+    let mut url = execd.url(&["pty", session.as_str(), "ws"]);
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|()| Fail::Other(format!("{what}: no WebSocket URL for {url}")))?;
@@ -623,5 +671,257 @@ mod tests {
         assert!(err.said().contains("too many frames"), "{}", err.said());
         drop(client);
         let _ = server.await;
+    }
+
+    /// Spawns a mock execd HTTP+WebSocket server that always returns `session_id` on
+    /// `POST /pty`, echoes `BIN_STDIN` bytes prefixed with `tag` as `BIN_STDOUT`, records
+    /// received stdin chunks, and records `DELETE` request paths.
+    async fn spawn_mock_execd(
+        session_id: &'static str,
+        tag: u8,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let deleted_log = Arc::clone(&deleted);
+
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut peek = [0u8; 256];
+                let Ok(n) = tcp.peek(&mut peek).await else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&peek[..n]);
+                let first_line = head.lines().next().unwrap_or_default().to_owned();
+                if first_line.starts_with("GET /pty/") {
+                    let tx = stdin_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                            return;
+                        };
+                        let _ = ws.send(Message::text(r#"{"type":"connected"}"#)).await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            match msg {
+                                Message::Binary(bytes) if bytes.first() == Some(&BIN_STDIN) => {
+                                    let data = bytes[1..].to_vec();
+                                    let _ = tx.send(data.clone());
+                                    let mut out = Vec::with_capacity(2 + data.len());
+                                    out.push(BIN_STDOUT);
+                                    out.push(tag);
+                                    out.extend_from_slice(&data);
+                                    let _ = ws.send(Message::Binary(out.into())).await;
+                                }
+                                Message::Text(text) if text.contains("SIGHUP") => {
+                                    let _ = ws
+                                        .send(Message::text(r#"{"type":"exit","exit_code":0}"#))
+                                        .await;
+                                    let _ = ws.send(Message::Close(None)).await;
+                                    break;
+                                }
+                                Message::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    });
+                } else {
+                    // Drain request headers + body for POST /pty or DELETE /pty/<id>.
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => req.extend_from_slice(&buf[..read]),
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let body = if req_line.starts_with("POST /pty ") {
+                        format!(r#"{{"session_id":"{session_id}"}}"#)
+                    } else if req_line.starts_with("DELETE ") {
+                        if let Some(path) = req_line.split_whitespace().nth(1) {
+                            deleted_log.lock().unwrap().push(path.to_owned());
+                        }
+                        "{}".to_owned()
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tcp.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        (format!("http://{addr}"), stdin_rx, deleted)
+    }
+
+    #[tokio::test]
+    async fn colliding_remote_session_ids_cannot_hijack_or_spoof_across_sandboxes() {
+        use std::collections::BTreeMap;
+        use steery_adapter_netguard::Policy;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Two distinct sandboxes both return the exact same remote execd session_id.
+        let (execd_a, mut stdin_a, deleted_a) = spawn_mock_execd("shared-pty-id", b'A').await;
+        let (execd_b, mut stdin_b, deleted_b) = spawn_mock_execd("shared-pty-id", b'B').await;
+
+        // Lifecycle server routing /v1/sandboxes/sb-a and /v1/sandboxes/sb-b to their execds.
+        let lifecycle = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lifecycle_url = format!("http://{}", lifecycle.local_addr().unwrap());
+        let (ep_a, ep_b) = (execd_a.clone(), execd_b.clone());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = lifecycle.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => req.extend_from_slice(&buf[..read]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let endpoint = if line.contains("/sandboxes/sb-a/") {
+                    &ep_a
+                } else {
+                    &ep_b
+                };
+                let body = format!(r#"{{"endpoint":"{endpoint}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let settings = BTreeMap::from([("OPENSANDBOX_URL".to_owned(), lifecycle_url)]);
+        let provider = Arc::new(Provider::with_policy(&settings, Policy::private()).unwrap());
+        let (channels, mut events) = Channels::for_test();
+
+        let Reach::Stream { stream: stream_a } = channels
+            .channel(
+                Arc::clone(&provider),
+                Channel {
+                    host: "sb-a".into(),
+                    command: vec!["cat".into()],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected stream for sb-a");
+        };
+        let Reach::Stream { stream: stream_b } = channels
+            .channel(
+                Arc::clone(&provider),
+                Channel {
+                    host: "sb-b".into(),
+                    command: vec!["cat".into()],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected stream for sb-b");
+        };
+
+        assert_eq!(stream_a, "sb-a#1");
+        assert_eq!(stream_b, "sb-b#2");
+        assert_ne!(stream_a, "shared-pty-id");
+        assert_ne!(stream_b, "shared-pty-id");
+
+        // Writes route strictly to each sandbox's own WebSocket, never hijacked by collision.
+        channels
+            .write(StreamWrite {
+                stream: stream_a.clone(),
+                bytes: STANDARD.encode(b"for-a"),
+            })
+            .await
+            .unwrap();
+        channels
+            .write(StreamWrite {
+                stream: stream_b.clone(),
+                bytes: STANDARD.encode(b"for-b"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(stdin_a.recv().await.unwrap(), b"for-a");
+        assert_eq!(stdin_b.recv().await.unwrap(), b"for-b");
+
+        // Responses carry each sandbox's own adapter-local stream id.
+        let mut got_data = HashMap::new();
+        for _ in 0..2 {
+            let (kind, params) = timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kind, method::STREAM_DATA);
+            let s = params["stream"].as_str().unwrap().to_owned();
+            let bytes = STANDARD.decode(params["bytes"].as_str().unwrap()).unwrap();
+            got_data.insert(s, bytes);
+        }
+        assert_eq!(got_data.get("sb-a#1").map(Vec::as_slice), Some(&b"Afor-a"[..]));
+        assert_eq!(got_data.get("sb-b#2").map(Vec::as_slice), Some(&b"Bfor-b"[..]));
+
+        // Closing sb-a deletes the remote execd session_id on sb-a only, leaving sb-b intact.
+        channels
+            .close(StreamClose {
+                stream: stream_a.clone(),
+            })
+            .await
+            .unwrap();
+        let (closed_kind, closed_params) = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed_kind, method::STREAM_CLOSED);
+        assert_eq!(closed_params["stream"], "sb-a#1");
+        assert_eq!(closed_params["exit"], 0);
+        assert_eq!(*deleted_a.lock().unwrap(), vec!["/pty/shared-pty-id"]);
+        assert!(deleted_b.lock().unwrap().is_empty());
+
+        // sb-b remains open and unaffected after sb-a closed.
+        channels
+            .write(StreamWrite {
+                stream: stream_b.clone(),
+                bytes: STANDARD.encode(b"still-b"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(stdin_b.recv().await.unwrap(), b"still-b");
+        let (kind, params) = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, method::STREAM_DATA);
+        assert_eq!(params["stream"], "sb-b#2");
+        assert_eq!(
+            STANDARD.decode(params["bytes"].as_str().unwrap()).unwrap(),
+            b"Bstill-b"
+        );
+
+        channels
+            .close(StreamClose {
+                stream: stream_b.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(*deleted_b.lock().unwrap(), vec!["/pty/shared-pty-id"]);
     }
 }

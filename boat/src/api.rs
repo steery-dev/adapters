@@ -482,7 +482,23 @@ impl Boat {
             .await?,
         )
         .await?;
-        Ok(hosted.url)
+        self.validate_hosted_url(&hosted.url)
+    }
+
+    /// Validates a Boat hosted URL under the derived-URL rule (blocking IMDS,
+    /// private/loopback pivots, non-HTTP schemes, cleartext downgrades, embedded
+    /// credentials, and query/fragment pollution).
+    fn validate_hosted_url(&self, raw: &str) -> Result<String, Fault> {
+        let url = self
+            .guard
+            .validate_derived_url(raw.trim(), "Boat hosted URL")
+            .map_err(Fault::Failed)?;
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(Fault::Failed(
+                "Boat hosted URL must not contain query or fragment".into(),
+            ));
+        }
+        Ok(url.as_str().trim_end_matches('/').to_owned())
     }
 
     /// `POST /sandboxes/{id}/commands`: `command` run in the host by its shell, waited for
@@ -933,5 +949,71 @@ pub mod tests {
             "{err:?}"
         );
         assert_eq!(pages.load(Ordering::SeqCst), MAX_LIST_PAGES);
+    }
+
+    #[tokio::test]
+    async fn host_validates_derived_urls() {
+        let cloud = Boat::with_policy(
+            "boat_secret".into(),
+            Some(DEFAULT_API),
+            None,
+            None,
+            Env::default(),
+            Policy::private(),
+        )
+        .unwrap();
+        assert_eq!(
+            cloud
+                .validate_hosted_url("https://bx1-8080.boat.dev")
+                .unwrap(),
+            "https://bx1-8080.boat.dev"
+        );
+        for bad in [
+            "http://bx1-8080.boat.dev",
+            "https://127.0.0.1:8080",
+            "https://localhost:8080",
+            "https://10.0.0.1:8080",
+            "https://192.168.1.5:8080",
+            "https://169.254.169.254/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:pass@bx1-8080.boat.dev",
+            "https://bx1-8080.boat.dev/?x=1",
+            "https://bx1-8080.boat.dev/#frag",
+        ] {
+            assert!(
+                cloud.validate_hosted_url(bad).is_err(),
+                "must reject hosted URL {bad}"
+            );
+        }
+
+        // End-to-end through Boat::host against a mock API server.
+        let ok_api = boat_answering(Some(200), r#"{"url":"https://bx1-8080.boat.dev"}"#).await;
+        assert_eq!(
+            boat_at(&ok_api)
+                .host("bx_1", 8080, Deadline::after(5))
+                .await
+                .unwrap(),
+            "https://bx1-8080.boat.dev"
+        );
+
+        for bad_json in [
+            r#"{"url":"http://169.254.169.254/latest"}"#,
+            r#"{"url":"http://public.example:8080"}"#,
+            r#"{"url":"file:///etc/passwd"}"#,
+            r#"{"url":"https://bx1-8080.boat.dev?x=1"}"#,
+        ] {
+            let bad_api = boat_answering(Some(200), bad_json).await;
+            assert!(
+                matches!(
+                    boat_at(&bad_api)
+                        .host("bx_1", 8080, Deadline::after(5))
+                        .await,
+                    Err(Fault::Failed(_))
+                ),
+                "host must reject {bad_json}"
+            );
+        }
     }
 }

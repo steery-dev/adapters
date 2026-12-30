@@ -39,6 +39,37 @@ const MAX_EXECD_HEADERS: usize = 32;
 const MAX_EXECD_HEADER_NAME: usize = 128;
 /// Maximum byte length of one execd endpoint header value.
 const MAX_EXECD_HEADER_VALUE: usize = 8 * 1024;
+/// Maximum byte length of an execd PTY session identifier.
+const MAX_SESSION_ID: usize = 128;
+
+/// A validated execd PTY session identifier (`[A-Za-z0-9._-]+`, 1..=128 bytes, never `.` or `..`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("execd answered no session id".into());
+        }
+        if raw.len() > MAX_SESSION_ID {
+            return Err(format!("execd session id exceeds {MAX_SESSION_ID} bytes"));
+        }
+        if raw == "." || raw == ".." {
+            return Err("execd session id must not be a relative path segment".into());
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("execd session id contains disallowed characters".into());
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Why a call to OpenSandbox did not succeed.
 #[derive(Debug)]
@@ -148,6 +179,9 @@ impl Execd {
         base: Url,
         raw_headers: impl IntoIterator<Item = (String, String)>,
     ) -> Result<Self, String> {
+        if base.query().is_some() || base.fragment().is_some() {
+            return Err("execd endpoint URL must not contain query or fragment".into());
+        }
         let mut headers = Vec::new();
         let mut seen = HashSet::new();
         for (name, value) in raw_headers {
@@ -455,11 +489,10 @@ impl Provider {
         } else {
             format!("{}://{raw}", self.api.scheme())
         };
-        let mut base = self
+        let base = self
             .guard
             .validate_derived_url(&raw, "execd endpoint")
             .map_err(|why| Fail::Other(format!("{what}: {why}")))?;
-        base.set_fragment(None);
         Execd::new(base, endpoint.headers.unwrap_or_default())
             .map_err(|why| Fail::Other(format!("{what}: {why}")))
     }
@@ -543,8 +576,8 @@ impl Provider {
         self.send(request, "remove file").await.map(drop)
     }
 
-    /// Open a pipe-mode PTY session running `command`; its id.
-    pub async fn open_pty(&self, execd: &Execd, command: &str) -> Result<String, Fail> {
+    /// Open a pipe-mode PTY session running `command`; its validated remote id.
+    pub async fn open_pty(&self, execd: &Execd, command: &str) -> Result<SessionId, Fail> {
         #[derive(Deserialize)]
         struct Made {
             #[serde(default)]
@@ -555,14 +588,15 @@ impl Provider {
             .execd_request(execd, Method::POST, &["pty"])
             .json(&json!({ "command": command }));
         let made: Made = read(what, &self.send(request, what).await?)?;
-        made.session_id
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| Fail::Other(format!("{what}: execd answered no session id")))
+        let raw = made
+            .session_id
+            .ok_or_else(|| Fail::Other(format!("{what}: execd answered no session id")))?;
+        SessionId::parse(&raw).map_err(|why| Fail::Other(format!("{what}: {why}")))
     }
 
     /// End the PTY session `session`, and whatever it still runs.
-    pub async fn delete_pty(&self, execd: &Execd, session: &str) -> Result<(), Fail> {
-        let request = self.execd_request(execd, Method::DELETE, &["pty", session]);
+    pub async fn delete_pty(&self, execd: &Execd, session: &SessionId) -> Result<(), Fail> {
+        let request = self.execd_request(execd, Method::DELETE, &["pty", session.as_str()]);
         self.send(request, "delete pty session").await.map(drop)
     }
 }
@@ -767,6 +801,87 @@ mod tests {
                 .unwrap_err()
                 .contains("more than")
         );
+    }
+
+    #[tokio::test]
+    async fn execd_rejects_query_and_fragment_pollution() {
+        for bad_endpoint in [
+            "127.0.0.1:44772?pty=1",
+            "http://127.0.0.1:44772/base?path=/etc/passwd",
+            "http://127.0.0.1:44772/base#frag",
+            "http://127.0.0.1:44772/?pty=1#frag",
+        ] {
+            let body: &'static str = Box::leak(
+                format!(r#"{{"endpoint":"{bad_endpoint}"}}"#).into_boxed_str(),
+            );
+            let url = answering(Some(200), body).await;
+            let api = provider(&url, None).unwrap();
+            let err = api.execd("sb1").await.unwrap_err();
+            assert!(
+                err.said().contains("query or fragment"),
+                "must reject {bad_endpoint}, got: {}",
+                err.said()
+            );
+        }
+        assert!(
+            Execd::new(Url::parse("http://127.0.0.1:44772?x=1").unwrap(), vec![])
+                .unwrap_err()
+                .contains("query or fragment")
+        );
+        assert!(
+            Execd::new(Url::parse("http://127.0.0.1:44772#frag").unwrap(), vec![])
+                .unwrap_err()
+                .contains("query or fragment")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pty_validates_session_id() {
+        let max_valid = "a".repeat(MAX_SESSION_ID);
+        for ok in ["s1", "pty_abc-123.XYZ", max_valid.as_str()] {
+            assert_eq!(SessionId::parse(ok).unwrap().as_str(), ok);
+        }
+        let too_long = "a".repeat(MAX_SESSION_ID + 1);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../other",
+            "a/b",
+            "a?pty=1",
+            "a#frag",
+            "a b",
+            "a%2fb",
+            "a\nb",
+            too_long.as_str(),
+        ] {
+            assert!(SessionId::parse(bad).is_err(), "must reject {bad:?}");
+        }
+
+        // End-to-end through open_pty against a mock execd HTTP server.
+        let ok_execd_url = answering(Some(200), r#"{"session_id":"pty_ok-1.2"}"#).await;
+        let api = provider(&ok_execd_url, None).unwrap();
+        let execd = Execd::new(Url::parse(&ok_execd_url).unwrap(), vec![]).unwrap();
+        assert_eq!(
+            api.open_pty(&execd, "id").await.unwrap().as_str(),
+            "pty_ok-1.2"
+        );
+
+        for bad_json in [
+            r#"{}"#,
+            r#"{"session_id":""}"#,
+            r#"{"session_id":"."}"#,
+            r#"{"session_id":".."}"#,
+            r#"{"session_id":"../ws"}"#,
+            r#"{"session_id":"bad?pty=1"}"#,
+        ] {
+            let bad_url = answering(Some(200), bad_json).await;
+            let execd = Execd::new(Url::parse(&bad_url).unwrap(), vec![]).unwrap();
+            assert!(
+                api.open_pty(&execd, "id").await.is_err(),
+                "open_pty must reject {bad_json}"
+            );
+        }
     }
 
     #[tokio::test]
