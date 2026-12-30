@@ -14,9 +14,10 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
+use steery_sdk::refusal::Word;
 use steery_sdk::start::{Command, Stdio};
 use steery_sdk::wire::process;
-use steery_sdk::{Error, Notifier, Program, refusal};
+use steery_sdk::{Error, Notifier, Program};
 
 /// Serves `make`'s program on one thread, whose work is reading the runtime's requests
 /// and writing answers, with one blocking thread per core for [`blocking`] besides those
@@ -43,7 +44,7 @@ pub async fn blocking<T: Send + 'static>(
 ) -> Result<T, Error> {
     tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| {
         Err(Error::refused(
-            refusal::REFUSED,
+            Word::Unclassified,
             format!("reading the system failed: {e}"),
         ))
     })
@@ -65,7 +66,7 @@ pub fn start(
     };
     let failed = |what: &str, path: &Path, e: io::Error| {
         Error::refused(
-            refusal::START_FAILED,
+            Word::StartFailed,
             format!("{what} {}: {e}", path.display()),
         )
     };
@@ -75,7 +76,7 @@ pub fn start(
             Stdio::from(File::open(path).map_err(|e| failed("stdin", path, e))?)
         }
         (None, true) => Stdio::from(held().map_err(|e| {
-            Error::refused(refusal::START_FAILED, format!("held stdin: {e}"))
+            Error::refused(Word::StartFailed, format!("held stdin: {e}"))
         })?),
         (None, false) => Stdio::null(),
     };
@@ -96,12 +97,12 @@ pub fn start(
     }
     let mut child = command
         .spawn_async()
-        .map_err(|e| Error::refused(refusal::START_FAILED, format!("{program}: {e}")))?;
+        .map_err(|e| Error::refused(Word::StartFailed, format!("{program}: {e}")))?;
     let pid = child
         .id()
-        .ok_or_else(|| Error::refused(refusal::START_FAILED, "it exited at once"))?;
+        .ok_or_else(|| Error::refused(Word::StartFailed, "it exited at once"))?;
     let process_start = process_start(pid)
-        .ok_or_else(|| Error::refused(refusal::START_FAILED, "its start time is unreadable"))?;
+        .ok_or_else(|| Error::refused(Word::StartFailed, "its start time is unreadable"))?;
     let status = start.status;
     tokio::spawn(async move {
         if let (Ok(ended), Some(path)) = (child.wait().await, status) {
@@ -342,7 +343,7 @@ mod tests {
         .unwrap();
         assert_eq!(ended(&status).await, process::Ended::Signal(9));
         let word = |refused: Result<process::Started, Error>| match refused {
-            Err(Error::Refused { word, .. }) => word,
+            Err(Error::Refused(outcome)) => outcome.word,
             other => panic!("{other:?}"),
         };
         assert_eq!(
@@ -350,14 +351,14 @@ mod tests {
                 asked(vec![folder.join("none").display().to_string()]),
                 |_| Some(1)
             )),
-            refusal::START_FAILED
+            Word::StartFailed
         );
         assert_eq!(
             word(start(
                 asked(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]),
                 |_| None
             )),
-            refusal::START_FAILED
+            Word::StartFailed
         );
         assert!(matches!(
             start(asked(Vec::new()), |_| Some(1)),

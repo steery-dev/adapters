@@ -17,9 +17,8 @@ use std::time::Duration;
 use libc::c_int;
 use steery_adapter_common::user_name;
 use steery_sdk::start::Command;
-use steery_sdk::wire::{self, process};
+use steery_sdk::wire::{self, process::{self, Connected}};
 use steery_sdk::{Error, refusal};
-use steery_sdk_27::wire::process::Connected;
 use tokio::time::Instant;
 
 /// `PROC_PIDFDVNODEPATHINFO` of `sys/proc_info.h`, which libc does not declare.
@@ -265,7 +264,7 @@ pub fn environ(environ: process::Environ) -> Result<process::Values, Error> {
     let mut buffer = Vec::new();
     let procargs = procargs(environ.pid, &mut buffer).ok_or_else(|| {
         Error::refused(
-            refusal::NOT_FOUND,
+            refusal::Word::Gone,
             format!("pid {}'s environment is unreadable", environ.pid),
         )
     })?;
@@ -294,7 +293,7 @@ pub fn files(files: process::Files) -> Result<process::Paths, Error> {
     }
     let unreadable = || {
         Error::refused(
-            refusal::NOT_FOUND,
+            refusal::Word::Gone,
             format!(
                 "pid {}'s descriptors: {}",
                 files.pid,
@@ -908,7 +907,7 @@ fn failed(program: &str, args: &[&str], output: &Output) -> String {
 
 /// Refused `refused` with launchd's line.
 fn refused(line: String) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    Error::refused(refusal::Word::Unclassified, line)
 }
 
 /// The five characters an XML document cannot carry raw. Every value written into the
@@ -1062,11 +1061,11 @@ fn same(pid: u32, process_start: u64) -> Result<(), Error> {
     match info(pid).filter(|info| !info.zombie) {
         Some(info) if info.start.abs_diff(process_start) <= process::SAME_START_MS => Ok(()),
         Some(_) => Err(Error::refused(
-            refusal::NOT_FOUND,
+            refusal::Word::Gone,
             format!("pid {pid} is another process now"),
         )),
         None => Err(Error::refused(
-            refusal::NOT_FOUND,
+            refusal::Word::Gone,
             format!("pid {pid} is gone"),
         )),
     }

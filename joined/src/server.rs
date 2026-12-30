@@ -170,13 +170,13 @@ impl Server {
     /// and a draining server's 503.
     pub fn refuse(&self, fail: Fail) -> Error {
         let (word, line) = match fail {
-            Fail::Http { status: 404, line } => (refusal::NOT_FOUND, line),
+            Fail::Http { status: 404, line } => (refusal::Word::Gone, line),
             Fail::Http {
                 status: 502..=504,
                 line,
             }
-            | Fail::Offline(line) => (refusal::OFFLINE, line),
-            Fail::Http { line, .. } | Fail::Other(line) => (refusal::REFUSED, line),
+            | Fail::Offline(line) => (refusal::Word::Offline, line),
+            Fail::Http { line, .. } | Fail::Other(line) => (refusal::Word::Unclassified, line),
         };
         Error::refused(word, self.line(&line))
     }

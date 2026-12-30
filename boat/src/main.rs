@@ -100,7 +100,7 @@ impl Adapter {
         });
         found
             .then_some(())
-            .ok_or_else(|| Error::refused(refusal::REFUSED, NO_SSH))
+            .ok_or_else(|| Error::refused(refusal::Word::Unclassified, NO_SSH))
     }
 
     /// The adapter's key pair, made in its folder the first time one is needed.
@@ -118,7 +118,7 @@ impl Adapter {
             .get()
             .ok_or_else(|| Error::invalid("the adapter was not initialized"))?;
         let keys = ssh::Keys::at(folder)
-            .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
+            .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Boat: {why}")))?;
         *kept = Some(keys.clone());
         Ok(keys)
     }
@@ -134,13 +134,11 @@ fn within(path: &std::ffi::OsStr, program: &str) -> bool {
 }
 
 impl Program for Adapter {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
-            Error::invalid(format!(
-                "this adapter speaks protocols {:?} only",
-                steery_sdk::PROTOCOLS
-            ))
-        })?;
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let given = |name: &str| {
             params
                 .settings
@@ -149,13 +147,13 @@ impl Program for Adapter {
                 .filter(|value| !value.is_empty())
         };
         let env = match params.settings.get("BOAT_ENV") {
-            Some(lines) => env_of(lines).map_err(|why| Error::refused(refusal::REFUSED, why))?,
+            Some(lines) => env_of(lines).map_err(|why| Error::refused(refusal::Word::Unclassified, why))?,
             None => Env::default(),
         };
         let size = given("BOAT_TYPE");
         if let Some(size) = size.filter(|size| !SIZES.contains(size)) {
             return Err(Error::refused(
-                refusal::REFUSED,
+                refusal::Word::Unclassified,
                 format!("BOAT_TYPE is {size}: give small, default, large or xlarge"),
             ));
         }
@@ -168,7 +166,7 @@ impl Program for Adapter {
                     given("BOAT_ENVIRONMENT").map(str::to_owned),
                     env,
                 )
-                .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?,
+                .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Boat: {why}")))?,
             ),
             None => None,
         };
@@ -247,7 +245,7 @@ impl Program for Adapter {
         let boat = || {
             self.boat.get().and_then(Option::as_ref).ok_or_else(|| {
                 Error::refused(
-                    refusal::REFUSED,
+                    refusal::Word::Unclassified,
                     "Boat: no API key was given: give BOAT_API_KEY",
                 )
             })
@@ -323,16 +321,19 @@ fn env_of(lines: &str) -> Result<Env, String> {
 /// time, and `room` where Boat had no room. A refused key is `refused`, never `offline`:
 /// it does not heal by waiting, and its line names the setting to give again. Its line
 /// never holds the API key.
-fn refuse(boat: &Boat, fault: Fault, otherwise: &'static str, room: &'static str) -> Error {
+fn refuse(boat: &Boat, fault: Fault, otherwise: refusal::Word, room: refusal::Word) -> Error {
     let (word, line) = match fault {
-        Fault::NotFound(line) => (refusal::NOT_FOUND, format!("Boat: {line}")),
+        Fault::NotFound(line) => (refusal::Word::Gone, format!("Boat: {line}")),
         Fault::KeyRefused { status, said } => (
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             format!("Boat refused the API key (HTTP {status}: {said}): give BOAT_API_KEY again"),
         ),
-        Fault::Offline(line) => (refusal::OFFLINE, format!("Boat: {line}")),
+        Fault::Offline(line) => (refusal::Word::Offline, format!("Boat: {line}")),
         // Boat answered, and the host was not there in time.
-        Fault::TimedOut(line) => (refusal::REFUSED, format!("Boat: {line} (timed out)")),
+        Fault::TimedOut(line) => (
+            refusal::Word::Unclassified,
+            format!("Boat: {line} (timed out)"),
+        ),
         Fault::NoPlace(line) => (room, format!("Boat: {line}")),
         Fault::Conflict { line, .. } | Fault::Failed(line) => (otherwise, format!("Boat: {line}")),
     };
@@ -398,7 +399,7 @@ async fn list(boat: &Boat, params: hosts::List) -> Result<hosts::Listed, Error> 
     let found = boat
         .list(&labels, None, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     let hosts = found
         .into_iter()
         // A cancelled make got no machine and was removed: no host.
@@ -429,7 +430,7 @@ async fn ensure(
         return Err(Error::invalid("key must be a non-empty string"));
     }
     let deadline = Deadline::after(LONG_SECONDS);
-    let fail = |fault| refuse(boat, fault, refusal::START_FAILED, refusal::NO_PLACE);
+    let fail = |fault| refuse(boat, fault, refusal::Word::StartFailed, refusal::Word::NoPlace);
     let mut mine = BTreeMap::from([
         (MINE.0.to_owned(), MINE.1.to_owned()),
         (KEY_LABEL.to_owned(), params.key.clone()),
@@ -448,7 +449,7 @@ async fn ensure(
         Some(hosts::Source::Dockerfile(text)) => {
             let image = image::of(text).map_err(|why| {
                 Error::refused(
-                    refusal::START_FAILED,
+                    refusal::Word::StartFailed,
                     format!("Boat cannot build this image: {why}"),
                 )
             })?;
@@ -869,7 +870,7 @@ async fn start(boat: &Boat, params: hosts::Target) -> Result<hosts::State, Error
     };
     let state = started
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::START_FAILED, refusal::START_FAILED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::StartFailed, refusal::Word::StartFailed))?;
     Ok(hosts::State { state })
 }
 
@@ -891,7 +892,7 @@ async fn stop(boat: &Boat, params: hosts::Target) -> Result<hosts::State, Error>
     };
     let state = stopped
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     Ok(hosts::State { state })
 }
 
@@ -911,7 +912,7 @@ async fn delete(
     };
     let state = deleted
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     if let Some(folder) = folder {
         steery_adapter_netguard::ssh::remove_pin(folder, id);
     }
@@ -923,7 +924,7 @@ async fn keepalive(boat: &Boat, params: hosts::Target) -> Result<wire::Empty, Er
     let id = named(&params.host)?;
     boat.extend(id, TTL_SECONDS, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     Ok(wire::Empty {})
 }
 
@@ -935,7 +936,7 @@ async fn expose(boat: &Boat, params: hosts::Expose) -> Result<hosts::Exposed, Er
     let url = boat
         .host(id, params.port, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     Ok(hosts::Exposed {
         url,
         headers: BTreeMap::new(),
@@ -962,11 +963,11 @@ async fn put(boat: &Boat, keys: &ssh::Keys, params: hosts::Put) -> Result<wire::
     let reach = boat
         .ssh(id, &keys.public, deadline)
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     let scope = boat.derived_scope();
     let verified_ip = ssh::verify_reach(&reach, scope)
         .await
-        .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
+        .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Boat: {why}")))?;
     let argv = keys
         .argv(
             id,
@@ -975,11 +976,11 @@ async fn put(boat: &Boat, keys: &ssh::Keys, params: hosts::Put) -> Result<wire::
             Some(verified_ip),
             &ssh::writing(&path, content.len(), params.mode),
         )
-        .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
+        .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Boat: {why}")))?;
     let within = deadline.left().unwrap_or_default();
     ssh::run(&argv, content, within).await.map_err(|why| {
         Error::refused(
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             one_line(
                 boat.key(),
                 &format!("Boat: writing {path} in {id}: {why}; nothing was left"),
@@ -1006,14 +1007,14 @@ async fn channel(
     let reach = boat
         .ssh(id, &keys.public, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(boat, fault, refusal::REFUSED, refusal::REFUSED))?;
+        .map_err(|fault| refuse(boat, fault, refusal::Word::Unclassified, refusal::Word::Unclassified))?;
     let scope = boat.derived_scope();
     let verified_ip = ssh::verify_reach(&reach, scope)
         .await
-        .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
+        .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Boat: {why}")))?;
     let argv = keys
         .argv(id, &reach, scope, Some(verified_ip), &params.command)
-        .map_err(|why| Error::refused(refusal::REFUSED, format!("Boat: {why}")))?;
+        .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Boat: {why}")))?;
     Ok(hosts::Reach::Argv {
         argv,
         env: BTreeMap::new(),
@@ -1041,11 +1042,11 @@ mod tests {
 
     /// The refusal word and line `hosts/list` answers against a Boat answering `status`
     /// with `body`.
-    async fn listed(status: u16, body: &'static str) -> (String, String) {
+    async fn listed(status: u16, body: &'static str) -> (refusal::Word, String) {
         let url = api::tests::boat_answering(Some(status), body).await;
         let boat = api::tests::boat_at(&url);
         match list(&boat, hosts::List { labels: None }).await {
-            Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
+            Err(Error::Refused(outcome)) => (outcome.word, outcome.evidence.line),
             other => panic!("{other:?}"),
         }
     }
@@ -1059,7 +1060,7 @@ mod tests {
             )
             .await,
             (
-                refusal::REFUSED.to_owned(),
+                refusal::Word::Unclassified,
                 "Boat refused the API key (HTTP 401: Invalid key [redacted]): give BOAT_API_KEY again"
                     .to_owned()
             )
@@ -1070,7 +1071,7 @@ mod tests {
     async fn boat_down_is_offline() {
         for status in [502, 503, 504] {
             let (word, line) = listed(status, "").await;
-            assert_eq!(word, refusal::OFFLINE, "{line}");
+            assert_eq!(word, refusal::Word::Offline, "{line}");
         }
     }
 
@@ -1096,11 +1097,11 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&ensured, Err(Error::Refused { word, .. }) if word == refusal::NO_PLACE),
+            matches!(&ensured, Err(Error::Refused(outcome)) if outcome.word == refusal::Word::NoPlace),
             "{ensured:?}"
         );
         let (word, _) = listed(429, r#"{"code":"rate_limited","message":"12 a minute"}"#).await;
-        assert_eq!(word, refusal::REFUSED);
+        assert_eq!(word, refusal::Word::Unclassified);
     }
 
     /// An image source is refused: Boat pulls no image.
@@ -1140,7 +1141,7 @@ mod tests {
         };
         let _ = without.boat.set(None);
         let refused = |answer: Result<Value, Error>| match answer {
-            Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
+            Err(Error::Refused(outcome)) => (outcome.word, outcome.evidence.line),
             other => panic!("{other:?}"),
         };
         for (method, params) in [
@@ -1156,7 +1157,7 @@ mod tests {
         ] {
             assert_eq!(
                 refused(without.call(method, params).await),
-                (refusal::REFUSED.to_owned(), NO_SSH.to_owned()),
+                (refusal::Word::Unclassified, NO_SSH.to_owned()),
                 "{method}"
             );
         }
@@ -1181,17 +1182,23 @@ mod tests {
                 ssh: OnceLock::from(ssh),
                 ..Adapter::default()
             };
-            match adapter.initialize(&params(json!({}))).unwrap().machine {
+            match adapter
+                .initialize(&params(json!({})), *steery_sdk::PROTOCOLS.last().unwrap())
+                .unwrap()
+                .machine
+            {
                 Some(wire::Machine::Hosts(facts)) => facts.unavailable,
                 other => panic!("{other:?}"),
             }
         };
         assert_eq!(unavailable(false).as_deref(), Some(NO_SSH));
         assert_eq!(unavailable(true), None);
-        let sized = Adapter::default()
-            .initialize(&params(json!({"BOAT_API_KEY": "k", "BOAT_TYPE": "huge"})));
+        let sized = Adapter::default().initialize(
+            &params(json!({"BOAT_API_KEY": "k", "BOAT_TYPE": "huge"})),
+            *steery_sdk::PROTOCOLS.last().unwrap(),
+        );
         assert!(
-            matches!(&sized, Err(Error::Refused { line: Some(line), .. }) if line.contains("BOAT_TYPE is huge")),
+            matches!(&sized, Err(Error::Refused(outcome)) if outcome.evidence.line.contains("BOAT_TYPE is huge")),
             "{sized:?}"
         );
     }

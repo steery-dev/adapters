@@ -15,9 +15,10 @@ use std::io;
 use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
+use steery_sdk::refusal::Word;
 use steery_sdk::wire::hosts::{self, Named};
 use steery_sdk::wire::{self, Empty};
-use steery_sdk::{Error, Program, method, params as given, refusal, result};
+use steery_sdk::{Error, Program, method, params as given, result};
 
 use crate::channel::Channels;
 use crate::server::{JoinedHost, Server, valid_host_id};
@@ -51,19 +52,17 @@ impl Joined {
     fn server(&self) -> Result<Arc<Server>, Error> {
         match &*self.server.read().unwrap_or_else(|e| e.into_inner()) {
             Ok(server) => Ok(server.clone()),
-            Err(why) => Err(Error::refused(refusal::REFUSED, format!("Steery: {why}"))),
+            Err(why) => Err(Error::refused(Word::Unclassified, format!("Steery: {why}"))),
         }
     }
 }
 
 impl Program for Joined {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
-            Error::invalid(format!(
-                "this adapter speaks protocols {:?} only",
-                steery_sdk::PROTOCOLS
-            ))
-        })?;
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         *self.server.write().unwrap_or_else(|e| e.into_inner()) =
             Server::new(&params.settings).map(Arc::new);
         Ok(wire::Initialized {

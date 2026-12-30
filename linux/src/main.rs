@@ -15,9 +15,8 @@ use std::time::Duration;
 use serde_json::Value;
 use steery_adapter_common::user_name;
 use steery_sdk::start::Command;
-use steery_sdk::wire::{self, process};
+use steery_sdk::wire::{self, process::{self, Connected}};
 use steery_sdk::{Error, Program, method, refusal};
-use steery_sdk_27::wire::process::Connected;
 use tokio::time::Instant;
 
 /// The seconds the runtime takes to stop once asked: its own shutdown grace, which its
@@ -42,13 +41,11 @@ struct Linux {
 }
 
 impl Program for Linux {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
-            Error::invalid(format!(
-                "this adapter speaks protocols {:?} only",
-                steery_sdk::PROTOCOLS
-            ))
-        })?;
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let _ = self.home.set(params.home.clone());
         Ok(wire::Initialized {
             protocol,
@@ -91,7 +88,7 @@ impl Program for Linux {
                 let asked = given(params)?;
                 result(blocking(move || listening(asked)).await?)
             }
-            steery_sdk_27::method::PROCESS_CONNECTED => {
+            method::PROCESS_CONNECTED => {
                 let asked = given(params)?;
                 result(blocking(move || connected(asked)).await?)
             }
@@ -222,7 +219,7 @@ fn command(pid: u32) -> Option<String> {
 fn environ(environ: process::Environ) -> Result<process::Values, Error> {
     same(environ.pid, environ.process_start)?;
     let bytes = fs::read(format!("/proc/{}/environ", environ.pid))
-        .map_err(|e| Error::refused(refusal::NOT_FOUND, format!("its environment: {e}")))?;
+        .map_err(|e| Error::refused(refusal::Word::Gone, format!("its environment: {e}")))?;
     let names: BTreeSet<&str> = environ.names.iter().map(String::as_str).collect();
     let mut values = BTreeMap::new();
     for pair in bytes.split(|byte| *byte == 0) {
@@ -248,7 +245,7 @@ fn files(files: process::Files) -> Result<process::Paths, Error> {
         return Ok(process::Paths { paths: Vec::new() });
     }
     let fds = fs::read_dir(format!("/proc/{}/fd", files.pid))
-        .map_err(|e| Error::refused(refusal::NOT_FOUND, format!("its descriptors: {e}")))?;
+        .map_err(|e| Error::refused(refusal::Word::Gone, format!("its descriptors: {e}")))?;
     let paths: BTreeSet<PathBuf> = fds
         .flatten()
         .filter(|fd| !files.writing || writes(files.pid, &fd.file_name()))
@@ -288,7 +285,7 @@ fn listening(listening: process::Listening) -> Result<process::Listeners, Error>
     }
     if tables == 0 {
         return Err(Error::refused(
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             "/proc/net/tcp and /proc/net/tcp6 are unreadable",
         ));
     }
@@ -341,7 +338,7 @@ fn connected(connected: Connected) -> Result<process::Listed, Error> {
     }
     if tables == 0 {
         return Err(Error::refused(
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             "/proc/net/tcp and /proc/net/tcp6 are unreadable",
         ));
     }
@@ -925,7 +922,7 @@ fn one_line(stderr: &[u8], status: ExitStatus) -> String {
 
 /// Refused `refused` with the manager's line.
 fn refused(line: String) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    Error::refused(refusal::Word::Unclassified, line)
 }
 
 /// Eight random hex digits, for a scope unit's name.
@@ -1147,11 +1144,11 @@ fn same(pid: u32, process_start: u64) -> Result<(), Error> {
     match stat(pid).filter(Stat::running) {
         Some(stat) if stat.start.abs_diff(process_start) <= process::SAME_START_MS => Ok(()),
         Some(_) => Err(Error::refused(
-            refusal::NOT_FOUND,
+            refusal::Word::Gone,
             format!("pid {pid} is another process now"),
         )),
         None => Err(Error::refused(
-            refusal::NOT_FOUND,
+            refusal::Word::Gone,
             format!("pid {pid} is gone"),
         )),
     }

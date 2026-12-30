@@ -178,7 +178,7 @@ impl Channels {
             .cloned()
             .ok_or_else(|| {
                 Error::refused(
-                    refusal::NOT_FOUND,
+                    refusal::Word::Gone,
                     format!("OpenSandbox: no open channel {stream}"),
                 )
             })
@@ -207,16 +207,16 @@ impl Channels {
         let execd = provider
             .execd(&asked.host)
             .await
-            .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
+            .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))?;
         let session = provider
             .open_pty(&execd, &command)
             .await
-            .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
+            .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))?;
         let (socket, early) = match join(&execd, &session, provider.guard()).await {
             Ok(joined) => joined,
             Err(fail) => {
                 let _ = provider.delete_pty(&execd, &session).await;
-                return Err(provider.refuse(fail, refusal::REFUSED));
+                return Err(provider.refuse(fail, refusal::Word::Unclassified));
             }
         };
         let stream = format!(
@@ -539,7 +539,7 @@ fn socket_fail(what: &str, error: &tungstenite::Error) -> Fail {
 }
 
 fn closing() -> Error {
-    Error::refused(refusal::OFFLINE, "OpenSandbox: the channel is closing")
+    Error::refused(refusal::Word::Offline, "OpenSandbox: the channel is closing")
 }
 
 fn json<T: serde::Serialize>(value: T) -> serde_json::Value {

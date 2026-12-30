@@ -99,7 +99,7 @@ impl OpenSandbox {
         match &*self.provider.read().unwrap_or_else(|e| e.into_inner()) {
             Ok(provider) => Ok(provider.clone()),
             Err(why) => Err(Error::refused(
-                refusal::REFUSED,
+                refusal::Word::Unclassified,
                 format!("OpenSandbox: {why}"),
             )),
         }
@@ -107,13 +107,11 @@ impl OpenSandbox {
 }
 
 impl Program for OpenSandbox {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
-            Error::invalid(format!(
-                "this adapter speaks protocols {:?} only",
-                steery_sdk::PROTOCOLS
-            ))
-        })?;
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         *self.provider.write().unwrap_or_else(|e| e.into_inner()) =
             Provider::new(&params.settings).map(Arc::new);
         Ok(wire::Initialized {
@@ -231,13 +229,13 @@ async fn until(
                 .map(|message| format!(": {message}"))
                 .unwrap_or_default();
             return Err(Fail::Refused(
-                refusal::START_FAILED,
+                refusal::Word::StartFailed,
                 format!("host {id} is {state}{said}"),
             ));
         }
         if Instant::now() >= deadline {
             return Err(Fail::Refused(
-                refusal::START_FAILED,
+                refusal::Word::StartFailed,
                 format!("host {id} is still {state}, not {}", want.join(" or ")),
             ));
         }
@@ -251,7 +249,7 @@ async fn list(provider: &Provider, asked: hosts::List) -> Result<hosts::Listed, 
     let found = provider
         .listed(&labels)
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
+        .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))?;
     let hosts = found
         .into_iter()
         .map(|found| hosts::Host {
@@ -275,7 +273,7 @@ async fn ensure(provider: &Provider, asked: Ensure) -> Result<Named, Error> {
     let listed = provider
         .listed(&mine)
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
+        .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))?;
     if let Some(found) = oldest(listed.iter()) {
         return Ok(Named {
             host: found.id.clone(),
@@ -304,7 +302,7 @@ async fn ensure(provider: &Provider, asked: Ensure) -> Result<Named, Error> {
         }
         None => {
             return Err(Error::refused(
-                refusal::NO_PLACE,
+                refusal::Word::NoPlace,
                 "OpenSandbox needs an image or a snapshot to make a host: it has no default. Name one as the machine's source.",
             ));
         }
@@ -312,7 +310,7 @@ async fn ensure(provider: &Provider, asked: Ensure) -> Result<Named, Error> {
     let made = provider
         .create(&body)
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::START_FAILED))?;
+        .map_err(|fail| provider.refuse(fail, refusal::Word::StartFailed))?;
     // OpenSandbox takes no name to make a host by and has nothing to lock on, so an
     // ensure for the same key in another process may have made one at the same time: the
     // oldest of them is the key's host, and a younger one made here is deleted.
@@ -382,7 +380,7 @@ async fn start(provider: &Provider, asked: Named) -> Result<State, Error> {
     };
     started
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::START_FAILED))
+        .map_err(|fail| provider.refuse(fail, refusal::Word::StartFailed))
 }
 
 /// Pause: OpenSandbox's only stop that keeps the host.
@@ -409,7 +407,7 @@ async fn pause(provider: &Provider, asked: Named) -> Result<State, Error> {
     };
     paused
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::REFUSED))
+        .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))
 }
 
 async fn delete(provider: &Provider, asked: Named) -> Result<State, Error> {
@@ -428,7 +426,7 @@ async fn delete(provider: &Provider, asked: Named) -> Result<State, Error> {
     };
     deleted
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::REFUSED))
+        .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))
 }
 
 /// Renew the host's expiration by the TTL it was made with; one with none never expires.
@@ -452,7 +450,7 @@ async fn keepalive(provider: &Provider, asked: Named) -> Result<Empty, Error> {
         Ok(Empty {})
     };
     kept.await
-        .map_err(|fail| provider.refuse(fail, refusal::REFUSED))
+        .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))
 }
 
 /// Write the file through execd, check that every byte is there, and remove what is not
@@ -471,7 +469,7 @@ async fn put(provider: &Provider, asked: Put) -> Result<Empty, Error> {
     let execd = provider
         .execd(id)
         .await
-        .map_err(|fail| provider.refuse(fail, refusal::REFUSED))?;
+        .map_err(|fail| provider.refuse(fail, refusal::Word::Unclassified))?;
     let written = async {
         provider.upload(&execd, path, content, asked.mode).await?;
         let size = provider.size(&execd, path).await?;
@@ -491,7 +489,7 @@ async fn put(provider: &Provider, asked: Put) -> Result<Empty, Error> {
             {
                 eprintln!("{}", provider.line(left.said()));
             }
-            Err(provider.refuse(fail, refusal::REFUSED))
+            Err(provider.refuse(fail, refusal::Word::Unclassified))
         }
     }
 }

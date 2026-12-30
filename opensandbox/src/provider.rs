@@ -81,7 +81,7 @@ pub enum Fail {
     /// Anything else, in one line.
     Other(String),
     /// A refusal already decided.
-    Refused(&'static str, String),
+    Refused(refusal::Word, String),
 }
 
 impl Fail {
@@ -302,18 +302,18 @@ impl Provider {
     /// refused key is `refused`, never `offline`: it does not heal by waiting, and its line
     /// names the setting to give. OpenSandbox down is a gateway answering for it (HTTP 502,
     /// 503, 504) as well as no answer at all (PROGRAMS.md §7).
-    pub fn refuse(&self, fail: Fail, otherwise: &'static str) -> Error {
+    pub fn refuse(&self, fail: Fail, otherwise: refusal::Word) -> Error {
         let (word, line) = match fail {
-            Fail::Http { status: 404, line } => (refusal::NOT_FOUND, self.line(&line)),
+            Fail::Http { status: 404, line } => (refusal::Word::Gone, self.line(&line)),
             Fail::Http {
                 status: 401 | 403,
                 line,
-            } => (refusal::REFUSED, self.line_for_key(&line)),
+            } => (refusal::Word::Unclassified, self.line_for_key(&line)),
             Fail::Http {
                 status: 502..=504,
                 line,
             }
-            | Fail::Offline(line) => (refusal::OFFLINE, self.line(&line)),
+            | Fail::Offline(line) => (refusal::Word::Offline, self.line(&line)),
             Fail::Http { line, .. } | Fail::Other(line) => (otherwise, self.line(&line)),
             Fail::Refused(word, line) => (word, self.line(&line)),
         };
@@ -702,7 +702,7 @@ mod tests {
     #[tokio::test]
     async fn strips_non_json_error_bodies_and_refuses_redirects() {
         let (word, line) = listed(500, "<html>secret internal dump</html>", true).await;
-        assert_eq!(word, refusal::REFUSED);
+        assert_eq!(word, refusal::Word::Unclassified);
         assert_eq!(line, "OpenSandbox: list hosts: HTTP 500");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -943,10 +943,10 @@ mod tests {
     #[test]
     fn errors_read_as_refusals_without_the_key() {
         let api = provider("http://localhost:8080", Some("sekrit")).unwrap();
-        let word = |fail: Fail| match api.refuse(fail, refusal::REFUSED) {
-            Error::Refused { word, line } => {
-                assert!(!line.unwrap_or_default().contains("sekrit"));
-                word
+        let word = |fail: Fail| match api.refuse(fail, refusal::Word::Unclassified) {
+            Error::Refused(outcome) => {
+                assert!(!outcome.evidence.line.contains("sekrit"));
+                outcome.word
             }
             other => panic!("{other:?}"),
         };
@@ -954,15 +954,21 @@ mod tests {
             status,
             line: "bad sekrit".into(),
         };
-        assert_eq!(word(http(404)), refusal::NOT_FOUND);
-        assert_eq!(word(http(401)), refusal::REFUSED);
-        assert_eq!(word(http(403)), refusal::REFUSED);
+        assert_eq!(word(http(404)), refusal::Word::Gone);
+        assert_eq!(word(http(401)), refusal::Word::Unclassified);
+        assert_eq!(word(http(403)), refusal::Word::Unclassified);
         for down in [502, 503, 504] {
-            assert_eq!(word(http(down)), refusal::OFFLINE);
+            assert_eq!(word(http(down)), refusal::Word::Offline);
         }
-        assert_eq!(word(http(500)), refusal::REFUSED);
-        assert_eq!(word(Fail::Offline("sekrit".into())), refusal::OFFLINE);
-        assert_eq!(word(Fail::Other("x".into())), refusal::REFUSED);
+        assert_eq!(word(http(500)), refusal::Word::Unclassified);
+        assert_eq!(
+            word(Fail::Offline("sekrit".into())),
+            refusal::Word::Offline
+        );
+        assert_eq!(
+            word(Fail::Other("x".into())),
+            refusal::Word::Unclassified
+        );
     }
 
     /// An OpenSandbox on localhost that answers every request with `status` and `body`,
@@ -998,14 +1004,14 @@ mod tests {
 
     /// The refusal word and line listing hosts answers against an OpenSandbox
     /// answering `status` with `body`, the key `sekrit` given where `key`.
-    async fn listed(status: u16, body: &'static str, key: bool) -> (String, String) {
+    async fn listed(status: u16, body: &'static str, key: bool) -> (refusal::Word, String) {
         let url = answering(Some(status), body).await;
         let api = provider(&url, key.then_some("sekrit")).unwrap();
         match api.refuse(
             api.listed(&BTreeMap::new()).await.unwrap_err(),
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
         ) {
-            Error::Refused { word, line } => (word, line.unwrap_or_default()),
+            Error::Refused(outcome) => (outcome.word, outcome.evidence.line),
             other => panic!("{other:?}"),
         }
     }
@@ -1016,13 +1022,13 @@ mod tests {
         assert_eq!(
             listed(401, body, true).await,
             (
-                refusal::REFUSED.to_owned(),
+                refusal::Word::Unclassified,
                 "OpenSandbox refused the API key (list hosts: HTTP 401 UNAUTHORIZED: bad key [redacted]): give OPENSANDBOX_API_KEY again"
                     .to_owned()
             )
         );
         let (word, line) = listed(403, body, false).await;
-        assert_eq!(word, refusal::REFUSED);
+        assert_eq!(word, refusal::Word::Unclassified);
         assert!(line.ends_with("give OPENSANDBOX_API_KEY"), "{line}");
     }
 
@@ -1030,7 +1036,7 @@ mod tests {
     async fn opensandbox_down_is_offline() {
         for status in [502, 503, 504] {
             let (word, line) = listed(status, "", true).await;
-            assert_eq!(word, refusal::OFFLINE, "{status}: {line}");
+            assert_eq!(word, refusal::Word::Offline, "{status}: {line}");
         }
         let url = answering(None, "").await;
         let api = provider(&url, None).unwrap();

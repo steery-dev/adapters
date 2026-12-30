@@ -97,7 +97,7 @@ impl Channels {
             .cloned()
             .ok_or_else(|| {
                 Error::refused(
-                    refusal::NOT_FOUND,
+                    refusal::Word::Gone,
                     format!("Steery: no open channel {stream}"),
                 )
             })
@@ -307,7 +307,7 @@ fn socket_fail(what: &str, error: &tungstenite::Error) -> Fail {
 }
 
 fn closing() -> Error {
-    Error::refused(refusal::OFFLINE, "Steery: the channel is closing")
+    Error::refused(refusal::Word::Offline, "Steery: the channel is closing")
 }
 
 fn json<T: serde::Serialize>(value: T) -> serde_json::Value {

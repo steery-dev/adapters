@@ -30,13 +30,11 @@ struct Mac {
 }
 
 impl Program for Mac {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
-            Error::invalid(format!(
-                "this adapter speaks protocols {:?} only",
-                steery_sdk::PROTOCOLS
-            ))
-        })?;
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let _ = self.home.set(params.home.clone());
         Ok(wire::Initialized {
             protocol,
@@ -77,7 +75,7 @@ impl Program for Mac {
                 result(blocking(move || macos::files(files)).await?)
             }
             method::PROCESS_LISTENING => result(macos::listening(given(params)?).await?),
-            steery_sdk_27::method::PROCESS_CONNECTED => {
+            method::PROCESS_CONNECTED => {
                 let connected = given(params)?;
                 result(blocking(move || macos::connected(connected)).await?)
             }
@@ -106,7 +104,7 @@ impl Program for Mac {
     #[cfg(not(target_os = "macos"))]
     async fn call(&self, _method: &str, _params: Value) -> Result<Value, Error> {
         Err(Error::refused(
-            steery_sdk::refusal::REFUSED,
+            steery_sdk::refusal::Word::Unclassified,
             "the macos adapter runs on macOS only",
         ))
     }

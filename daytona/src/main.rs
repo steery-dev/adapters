@@ -91,7 +91,7 @@ impl Adapter {
             .get_or_init(|| std::env::var_os("PATH").is_some_and(|path| ssh_within(&path)));
         found
             .then_some(())
-            .ok_or_else(|| Error::refused(refusal::REFUSED, NO_SSH))
+            .ok_or_else(|| Error::refused(refusal::Word::Unclassified, NO_SSH))
     }
 }
 
@@ -105,23 +105,21 @@ fn ssh_within(path: &std::ffi::OsStr) -> bool {
 }
 
 impl Program for Adapter {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_sdk::pick(&params.protocol).ok_or_else(|| {
-            Error::invalid(format!(
-                "this adapter speaks protocols {:?} only",
-                steery_sdk::PROTOCOLS
-            ))
-        })?;
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let given = |name: &str| params.settings.get(name).filter(|value| !value.is_empty());
         let disk = disk_of(given("DAYTONA_DISK_GB").map(String::as_str))
-            .map_err(|why| Error::refused(refusal::REFUSED, why))?;
+            .map_err(|why| Error::refused(refusal::Word::Unclassified, why))?;
         let env = match given("DAYTONA_ENV") {
-            Some(lines) => env_of(lines).map_err(|why| Error::refused(refusal::REFUSED, why))?,
+            Some(lines) => env_of(lines).map_err(|why| Error::refused(refusal::Word::Unclassified, why))?,
             None => Env::default(),
         };
         let allowed_proxies =
             parse_allowed_proxies(given("DAYTONA_ALLOWED_PROXY_DOMAINS").map(String::as_str))
-                .map_err(|why| Error::refused(refusal::REFUSED, why))?;
+                .map_err(|why| Error::refused(refusal::Word::Unclassified, why))?;
         let daytona = match given("DAYTONA_API_KEY") {
             Some(key) => Some(
                 Daytona::new(
@@ -132,7 +130,7 @@ impl Program for Adapter {
                     disk,
                     allowed_proxies,
                 )
-                .map_err(|why| Error::refused(refusal::REFUSED, format!("Daytona: {why}")))?,
+                .map_err(|why| Error::refused(refusal::Word::Unclassified, format!("Daytona: {why}")))?,
             ),
             None => None,
         };
@@ -213,7 +211,7 @@ impl Program for Adapter {
         let daytona = || {
             self.daytona.get().and_then(Option::as_ref).ok_or_else(|| {
                 Error::refused(
-                    refusal::REFUSED,
+                    refusal::Word::Unclassified,
                     "Daytona: no API key was given: give DAYTONA_API_KEY",
                 )
             })
@@ -325,18 +323,21 @@ fn env_of(lines: &str) -> Result<Env, String> {
 /// The refusal a fault is; `otherwise` where it is none of not found, key, down or time.
 /// A refused key is `refused`, never `offline`: it does not heal by waiting, and its line
 /// names the setting to give again. Its line never holds the API key.
-fn refuse(daytona: &Daytona, fault: Fault, otherwise: &'static str) -> Error {
+fn refuse(daytona: &Daytona, fault: Fault, otherwise: refusal::Word) -> Error {
     let (word, line) = match fault {
-        Fault::NotFound(line) => (refusal::NOT_FOUND, format!("Daytona: {line}")),
+        Fault::NotFound(line) => (refusal::Word::Gone, format!("Daytona: {line}")),
         Fault::KeyRefused { status, said } => (
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             format!(
                 "Daytona refused the API key (HTTP {status}: {said}): give DAYTONA_API_KEY again"
             ),
         ),
-        Fault::Offline(line) => (refusal::OFFLINE, format!("Daytona: {line}")),
+        Fault::Offline(line) => (refusal::Word::Offline, format!("Daytona: {line}")),
         // Daytona answered, and the host was not there in time.
-        Fault::TimedOut(line) => (refusal::REFUSED, format!("Daytona: {line} (timed out)")),
+        Fault::TimedOut(line) => (
+            refusal::Word::Unclassified,
+            format!("Daytona: {line} (timed out)"),
+        ),
         Fault::Conflict(line) | Fault::Failed(line) | Fault::Errored(line) => {
             (otherwise, format!("Daytona: {line}"))
         }
@@ -378,7 +379,7 @@ async fn list(daytona: &Daytona, params: hosts::List) -> Result<hosts::Listed, E
     let found = daytona
         .list(&labels, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     let hosts = found
         .into_iter()
         .map(|host| hosts::Host {
@@ -459,7 +460,7 @@ async fn ensure(daytona: &Daytona, params: hosts::Ensure) -> Result<hosts::Named
     };
     let host = ensured
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::START_FAILED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::StartFailed))?;
     Ok(hosts::Named { host })
 }
 
@@ -491,8 +492,8 @@ async fn start(daytona: &Daytona, params: hosts::Target) -> Result<hosts::State,
     let state = started(daytona, id, Deadline::after(LONG_SECONDS))
         .await
         .map_err(|fault| match fault {
-            Fault::Errored(line) => refuse(daytona, Fault::Failed(line), refusal::START_FAILED),
-            fault => refuse(daytona, fault, refusal::REFUSED),
+            Fault::Errored(line) => refuse(daytona, Fault::Failed(line), refusal::Word::StartFailed),
+            fault => refuse(daytona, fault, refusal::Word::Unclassified),
         })?;
     Ok(hosts::State { state })
 }
@@ -571,7 +572,7 @@ async fn stop(daytona: &Daytona, params: hosts::Target) -> Result<hosts::State, 
     let id = named(&params.host)?;
     let state = stopped(daytona, id, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     Ok(hosts::State { state })
 }
 
@@ -601,7 +602,7 @@ async fn delete(daytona: &Daytona, params: hosts::Target) -> Result<hosts::State
     };
     let state = deleted
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     Ok(hosts::State { state })
 }
 
@@ -625,7 +626,7 @@ async fn archive(daytona: &Daytona, params: hosts::Target) -> Result<hosts::Stat
     };
     let state = archived
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     Ok(hosts::State { state })
 }
 
@@ -635,7 +636,7 @@ async fn keepalive(daytona: &Daytona, params: hosts::Target) -> Result<wire::Emp
     daytona
         .act(id, "last-activity", Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     Ok(wire::Empty {})
 }
 
@@ -651,7 +652,7 @@ async fn expose(daytona: &Daytona, params: hosts::Expose) -> Result<hosts::Expos
     };
     let url = exposed
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     Ok(hosts::Exposed {
         url,
         headers: BTreeMap::new(),
@@ -677,7 +678,7 @@ async fn put(daytona: &Daytona, params: hosts::Put) -> Result<wire::Empty, Error
         .map_err(|e| Error::invalid(format!("content must be base64: {e}")))?;
     let length = content.len() as u64;
     let deadline = Deadline::after(LONG_SECONDS);
-    let fail = |fault| refuse(daytona, fault, refusal::REFUSED);
+    let fail = |fault| refuse(daytona, fault, refusal::Word::Unclassified);
     let host = daytona.get(id, deadline).await.map_err(fail)?;
     let toolbox = daytona.toolbox(&host).map_err(fail)?;
     let within = deadline
@@ -706,7 +707,7 @@ async fn put(daytona: &Daytona, params: hosts::Put) -> Result<wire::Empty, Error
             Err(fault) => format!("could not remove it: {fault:?}"),
         };
         return Err(Error::refused(
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             one_line(
                 daytona.key(),
                 &format!(
@@ -738,14 +739,14 @@ async fn channel(
     let access = daytona
         .ssh_access(id, SSH_MINUTES, Deadline::after(CHANGE_SECONDS))
         .await
-        .map_err(|fault| refuse(daytona, fault, refusal::REFUSED))?;
+        .map_err(|fault| refuse(daytona, fault, refusal::Word::Unclassified))?;
     let (host, port) = gateway(
         access.ssh_command.as_deref().unwrap_or(""),
         daytona.is_daytona_cloud(),
     )
     .map_err(|why| {
         Error::refused(
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             one_line(daytona.key(), &format!("Daytona: {why}")),
         )
     })?;
@@ -754,7 +755,7 @@ async fn channel(
         .await
         .map_err(|why| {
             Error::refused(
-                refusal::REFUSED,
+                refusal::Word::Unclassified,
                 one_line(daytona.key(), &format!("Daytona: {why}")),
             )
         })?;
@@ -768,7 +769,7 @@ async fn channel(
     )
     .map_err(|why| {
         Error::refused(
-            refusal::REFUSED,
+            refusal::Word::Unclassified,
             one_line(daytona.key(), &format!("Daytona: {why}")),
         )
     })?;
@@ -984,7 +985,7 @@ mod tests {
 
     /// The refusal word and line `hosts/list` answers against a Daytona answering
     /// `status` with `body`.
-    async fn listed(status: u16, body: &'static str) -> (String, String) {
+    async fn listed(status: u16, body: &'static str) -> (refusal::Word, String) {
         let url = api::tests::daytona_answering(Some(status), body).await;
         let daytona = Daytona::with_policy(
             "sk-secret".into(),
@@ -997,7 +998,7 @@ mod tests {
         )
         .unwrap();
         match list(&daytona, hosts::List { labels: None }).await {
-            Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
+            Err(Error::Refused(outcome)) => (outcome.word, outcome.evidence.line),
             other => panic!("{other:?}"),
         }
     }
@@ -1007,20 +1008,20 @@ mod tests {
         assert_eq!(
             listed(401, r#"{"message":"Invalid API key sk-secret"}"#).await,
             (
-                refusal::REFUSED.to_owned(),
+                refusal::Word::Unclassified,
                 "Daytona refused the API key (HTTP 401: Invalid API key [redacted]): give DAYTONA_API_KEY again"
                     .to_owned()
             )
         );
         let (word, _) = listed(403, r#"{"message":"Forbidden resource"}"#).await;
-        assert_eq!(word, refusal::REFUSED);
+        assert_eq!(word, refusal::Word::Unclassified);
     }
 
     #[tokio::test]
     async fn daytona_down_is_offline() {
         for status in [502, 503, 504] {
             let (word, line) = listed(status, "").await;
-            assert_eq!(word, refusal::OFFLINE, "{line}");
+            assert_eq!(word, refusal::Word::Offline, "{line}");
         }
     }
 
@@ -1056,11 +1057,11 @@ mod tests {
             r#"{"id":"h","state":"error","errorReason":"No space left on device","recoverable":false}"#,
         )])
         .await;
-        let Err(Error::Refused { word, line }) = answer else {
+        let Err(Error::Refused(outcome)) = answer else {
             panic!("{answer:?}");
         };
-        assert_eq!(word, refusal::START_FAILED);
-        let line = line.unwrap_or_default();
+        assert_eq!(outcome.word, refusal::Word::StartFailed);
+        let line = outcome.evidence.line;
         assert!(line.contains("No space left on device"), "{line}");
         assert!(line.contains("cannot recover"), "{line}");
         assert_eq!(seen, ["GET /sandbox/h"]);
@@ -1106,11 +1107,11 @@ mod tests {
             ),
         ])
         .await;
-        let Err(Error::Refused { word, line }) = answer else {
+        let Err(Error::Refused(outcome)) = answer else {
             panic!("{answer:?}");
         };
-        assert_eq!(word, refusal::START_FAILED);
-        let line = line.unwrap_or_default();
+        assert_eq!(outcome.word, refusal::Word::StartFailed);
+        let line = outcome.evidence.line;
         assert!(line.contains("cannot be further expanded"), "{line}");
         assert_eq!(seen, ["GET /sandbox/h", "POST /sandbox/h/recover"]);
     }
@@ -1121,10 +1122,10 @@ mod tests {
     async fn another_refusal_of_a_start_is_not_start_failed() {
         let (answer, _) =
             started_against(vec![(409, r#"{"message":"state change in progress"}"#)]).await;
-        let Err(Error::Refused { word, .. }) = answer else {
+        let Err(Error::Refused(outcome)) = answer else {
             panic!("{answer:?}");
         };
-        assert_eq!(word, refusal::REFUSED);
+        assert_eq!(outcome.word, refusal::Word::Unclassified);
     }
 
     /// Without `ssh` on this computer no channel can be had, so `hosts/channel` refuses
@@ -1138,7 +1139,7 @@ mod tests {
             ..Adapter::default()
         };
         let refused = |answer: Result<Value, Error>| match answer {
-            Err(Error::Refused { word, line }) => (word, line.unwrap_or_default()),
+            Err(Error::Refused(outcome)) => (outcome.word, outcome.evidence.line),
             other => panic!("{other:?}"),
         };
         let asked = serde_json::json!({"host": "s", "command": ["steery", "serve"]});
@@ -1150,7 +1151,7 @@ mod tests {
             };
             assert_eq!(
                 refused(without.call(method, params).await),
-                (refusal::REFUSED.to_owned(), NO_SSH.to_owned()),
+                (refusal::Word::Unclassified, NO_SSH.to_owned()),
                 "{method}"
             );
         }
@@ -1179,7 +1180,11 @@ mod tests {
                 ssh: OnceLock::from(ssh),
                 ..Adapter::default()
             };
-            match adapter.initialize(&params).unwrap().machine {
+            match adapter
+                .initialize(&params, *steery_sdk::PROTOCOLS.last().unwrap())
+                .unwrap()
+                .machine
+            {
                 Some(wire::Machine::Hosts(facts)) => facts.unavailable,
                 other => panic!("{other:?}"),
             }
