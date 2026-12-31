@@ -49,6 +49,59 @@ if [[ $publish -eq 1 ]]; then
 else
   export CARGO_INCREMENTAL=1
 fi
+
+# Linux builds link glibc 2.30 at most, so they run in every current Linux image.
+targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu.2.30 aarch64-unknown-linux-gnu.2.30)
+
+# Resolve the rust-toolchain.toml compiler through rustup and put its toolchain bin first
+# on PATH so a Homebrew rustc/cargo earlier in PATH never shadows rustup's targets.
+rustup_bin=""
+if [[ ${RUSTUP+x} ]]; then
+  if [[ -n "$RUSTUP" ]]; then
+    rustup_bin=$(command -v "$RUSTUP" 2>/dev/null || true)
+  fi
+elif ! rustup_bin=$(command -v rustup 2>/dev/null); then
+  for candidate in "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" /opt/homebrew/opt/rustup/bin/rustup /usr/local/opt/rustup/bin/rustup; do
+    if [[ -x "$candidate" ]]; then
+      rustup_bin=$candidate
+      break
+    fi
+  done
+fi
+if [[ -z "$rustup_bin" ]]; then
+  echo "release.sh: rustup is missing; install rustup (https://rustup.rs) so release.sh can use rust-toolchain.toml" >&2
+  exit 1
+fi
+unset RUSTUP_TOOLCHAIN CARGO RUSTC
+if ! cargo_bin=$("$rustup_bin" which cargo) || [[ -z "$cargo_bin" ]]; then
+  echo "release.sh: rustup could not resolve cargo for rust-toolchain.toml" >&2
+  exit 1
+fi
+toolchain_bin=$(cd "$(dirname "$cargo_bin")" && pwd)
+cargo_home_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+case ":$PATH:" in
+  *":$cargo_home_bin:"*) ;;
+  *)
+    if [[ -d "$cargo_home_bin" ]]; then
+      PATH="$PATH:$cargo_home_bin"
+    fi
+    ;;
+esac
+export PATH="$toolchain_bin:$PATH"
+
+installed_targets=$("$rustup_bin" target list --installed)
+missing_targets=()
+for zig_target in "${targets[@]}"; do
+  target=${zig_target%.2.30}
+  case $'\n'"$installed_targets"$'\n' in
+    *$'\n'"$target"$'\n'*) ;;
+    *) missing_targets+=("$target") ;;
+  esac
+done
+if [[ ${#missing_targets[@]} -gt 0 ]]; then
+  "$rustup_bin" target add "${missing_targets[@]}"
+fi
+
 profile=${STEERY_RELEASE_PROFILE:-ship}
 if [[ -z "${STEERY_CARGO_CACHE_DIR:-}" ]]; then
   if [[ $(uname -s) == Darwin ]]; then
@@ -60,8 +113,6 @@ else
   cache_root=$STEERY_CARGO_CACHE_DIR
 fi
 
-# Linux builds link glibc 2.30 at most, so they run in every current Linux image.
-targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu.2.30 aarch64-unknown-linux-gnu.2.30)
 # Each crate and the systems it is built for: `apple`, `linux` or `all`.
 crates=(macos:apple linux:linux daytona:all opensandbox:all boat:all joined:all)
 
