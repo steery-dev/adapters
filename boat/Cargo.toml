@@ -1,29 +1,20 @@
 [package]
 name = "steery-adapter-boat"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Steery's adapter for Boat: it makes, starts, stops and reaches hosts on Boat (boat.dev) through Boat's REST API and SSH."
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.0" }
-steery-adapter-netguard = { path = "../netguard", features = ["ssh"] }
-base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-time = { version = "0.3", features = ["parsing"] }
-tokio = { version = "1", features = ["rt", "macros", "time", "io-util", "sync"] }
+steery-sdk.workspace = true
+steery-adapter-netguard = { workspace = true, features = ["ssh"] }
+base64.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls", "json", "http2"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "sync"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "io-util"] }
-
-# Its own workspace, so it builds alone.
-[workspace]
-
-[profile.ship]
-inherits = "release"
-lto = false
-codegen-units = 256
-incremental = true
+tokio = { workspace = true, features = ["net", "io-util"] }

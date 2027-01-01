@@ -36,15 +36,47 @@ cd "$root"
 # incremental caches from a clean tree whose commit is on origin/main.
 cargo_extra=()
 publish_target_root=""
+seq=""
+preflight_sign() {
+  local preflight_dir rc=0
+  preflight_dir=$(mktemp -d "${TMPDIR:-/tmp}/steery-release-sign-preflight.XXXXXX")
+  python3 -c '
+import json, sys
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    json.dump({
+        "release": sys.argv[1],
+        "programs": [{
+            "id": "preflight",
+            "kind": sys.argv[2],
+            "files": {"aarch64-apple-darwin": {"archive": "preflight.tar.gz", "sha256": "0" * 64}},
+        }],
+    }, fh)
+' "$tag" adapter "$preflight_dir/preflight.json"
+  python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/adapters \
+    --manifest "$preflight_dir/preflight.json" --commit "$commit" --seq "$seq" \
+    --out "$preflight_dir/preflight.sig" >/dev/null || rc=$?
+  rm -rf "$preflight_dir"
+  return "$rc"
+}
 if [[ $publish -eq 1 ]]; then
+  [[ $pack -eq 1 ]] || { echo "release.sh: --publish needs the pack step" >&2; exit 2; }
   [[ -z $(git status --porcelain) ]] || { echo "release.sh: working tree is dirty; commit or clean before --publish" >&2; exit 1; }
+  if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+    echo "release.sh: cannot --publish from a shallow clone (git rev-list --count would collapse --seq); run git fetch --unshallow first" >&2
+    exit 1
+  fi
   commit=$(git rev-parse HEAD)
   git fetch --quiet origin
   git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main" >&2; exit 1; }
-  publish_target_root=$(mktemp -d)
+  seq=$(git rev-list --count "$commit")
+  # Verify the release key, authority chain, and signer command before compiling.
+  preflight_sign
+  publish_target_root=$(mktemp -d "${TMPDIR:-/tmp}/steery-adapters-release.XXXXXX")
   trap 'rm -rf "$publish_target_root"' EXIT
   export CARGO_INCREMENTAL=0
   export RUSTC_WRAPPER=""
+  export CARGO_BUILD_RUSTC_WRAPPER=""
+  unset CARGO_TARGET_DIR
   cargo_extra=(--config 'build.rustc-wrapper=""')
 else
   export CARGO_INCREMENTAL=1
@@ -113,8 +145,13 @@ else
   cache_root=$STEERY_CARGO_CACHE_DIR
 fi
 
-# Each crate and the systems it is built for: `apple`, `linux` or `all`.
+# Each workspace crate and the systems it is built for: `apple`, `linux` or `all`.
 crates=(macos:apple linux:linux daytona:all opensandbox:all boat:all joined:all)
+if [[ $publish -eq 1 ]]; then
+  workspace_target=$publish_target_root
+else
+  workspace_target=${CARGO_TARGET_DIR:-"$cache_root"}
+fi
 
 rm -rf dist
 for zig_target in "${targets[@]}"; do
@@ -128,13 +165,8 @@ for zig_target in "${targets[@]}"; do
   for entry in "${crates[@]}"; do
     crate=${entry%%:*} on=${entry#*:}
     [[ $on == all || $on == "$os" ]] || continue
-    if [[ $publish -eq 1 ]]; then
-      crate_target="$publish_target_root/$crate"
-    else
-      crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
-    fi
-    (cd "$crate" && CARGO_TARGET_DIR="$crate_target" "${build[@]}" ${cargo_extra[@]+"${cargo_extra[@]}"} --profile "$profile" --locked --target "$zig_target")
-    cp "$crate_target/$target/$profile/steery-adapter-$crate" "dist/$target/"
+    CARGO_TARGET_DIR="$workspace_target" "${build[@]}" ${cargo_extra[@]+"${cargo_extra[@]}"} --profile "$profile" --locked --target "$zig_target" -p "steery-adapter-$crate"
+    cp "$workspace_target/$target/$profile/steery-adapter-$crate" "dist/$target/"
   done
 done
 
@@ -149,6 +181,6 @@ done
 [[ $publish -eq 1 ]] || exit 0
 # The signature is a file beside the manifest, which the release uploads with it.
 python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/adapters \
-  --manifest dist/release/steery-programs.json --commit "$commit" --seq "$(git rev-list --count "$commit")"
+  --manifest dist/release/steery-programs.json --commit "$commit" --seq "$seq"
 # Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
 GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null

@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+  "common",
+  "netguard",
+  "boat",
+  "daytona",
+  "joined",
+  "linux",
+  "macos",
+  "opensandbox",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.0" }
+steery-adapter-common = { path = "common" }
+steery-adapter-netguard = { path = "netguard" }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["parsing"] }
+tokio = "1"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+url = "2"
+
+[profile.ship]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

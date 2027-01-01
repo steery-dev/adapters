@@ -28,9 +28,11 @@ boat/        steery-adapter-boat: hosts on Boat
 joined/      steery-adapter-joined: hosts that join their machine through Steery's server
 ```
 
-Each crate is a Cargo workspace of its own, with its own `Cargo.lock`, so it builds alone.
+All adapter crates share one root Cargo workspace (`Cargo.toml` + `Cargo.lock`) with
+`[workspace.dependencies]`, so `steery-sdk` bumps edit one manifest and one lockfile while
+any crate still builds via `-p <pkg>` or from its folder.
 What `linux` and `macos` share, where POSIX behaves the same on both, is the
-[`common`](common/) crate, `steery-adapter-common`, each naming it by path (`../common`):
+[`common`](common/) crate, `steery-adapter-common`:
 `process/start`'s detached start with its `STEERY_STARTED`, status file and `held`
 standard input (an unlinked FIFO the process alone holds, so it never ends), the output
 files it appends to, and a user's name. What each system keeps — `/proc` or libproc,
@@ -39,9 +41,8 @@ systemd or launchd — stays in its own adapter.
 ## Building
 
 The SDK and the protocol live in [steery-dev/sdk](https://github.com/steery-dev/sdk).
-Every crate names the SDK by git, at a tag,
-`steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v3.0.0" }`, and pins its
-toolchain in `rust-toolchain.toml`:
+The root `Cargo.toml` pins `steery-sdk` in `[workspace.dependencies]` by git tag, and
+`rust-toolchain.toml` pins the Rust toolchain:
 
 ```sh
 git clone https://github.com/steery-dev/adapters
@@ -85,8 +86,9 @@ their own `cargo test`.
 An adapter for a machine Steery does not ship is a program like these. `linux/` is the
 worked example: one file, `src/main.rs`.
 
-- **Its crate** depends on `steery-sdk` by git as above, with `tokio` for its runtime and
-  `serde_json` for the parameters, and declares an empty `[workspace]` so it builds alone.
+- **Its crate** depends on `steery-sdk` (via `workspace = true` inside this repository, or by
+  git tag in a standalone repository), with `tokio` for its runtime and `serde_json` for the
+  parameters.
   Its binary is named `steery-adapter-<id>`; `main` is
   `steery_sdk::serve(|_notifier| Linux::default())`. The SDK reads requests, answers each
   one, and gives the notifier for what the adapter says unasked (a `stream` channel's
