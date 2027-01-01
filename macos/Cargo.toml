@@ -1,22 +1,13 @@
 [package]
 name = "steery-adapter-macos"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Steery's adapter for macOS: it starts, finds and signals processes, and plans a launchd agent."
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.0" }
-steery-adapter-common = { path = "../common" }
-libc = "0.2"
-serde_json = "1"
-tokio = { version = "1", features = ["rt", "time"] }
-
-# Its own workspace, so it builds alone.
-[workspace]
-
-[profile.ship]
-inherits = "release"
-lto = false
-codegen-units = 256
-incremental = true
+steery-sdk.workspace = true
+steery-adapter-common.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }

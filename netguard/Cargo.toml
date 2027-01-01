@@ -1,8 +1,8 @@
 [package]
 name = "steery-adapter-netguard"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Shared network-boundary SSRF guards, validated HTTP/WebSocket dialing, and SSH validation and host-key pinning for Steery's remote-host adapters."
 
 [features]
@@ -11,14 +11,11 @@ ws = ["tokio/net"]
 ssh = ["dep:base64", "dep:sha2", "tokio/net", "tokio/time"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
-reqwest = { version = "0.12", default-features = false }
-sha2 = { version = "0.10", optional = true }
-tokio = { version = "1", features = ["rt"] }
-url = "2"
+base64 = { workspace = true, optional = true }
+reqwest.workspace = true
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt"] }
+url.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "net", "io-util"] }
-
-# Its own workspace, so it builds alone.
-[workspace]
+tokio = { workspace = true, features = ["macros", "net", "io-util"] }
